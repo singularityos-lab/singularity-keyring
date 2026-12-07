@@ -8,7 +8,7 @@ namespace Singularity.Keyring {
     public class SecretService : Object {
 
         private DBusConnection _conn;
-        private Gtk.Application _gtk_app;
+        private Sit.Application _gtk_app;
         private Store          _store;
         private UnlockDialog   _dialog;
 
@@ -30,7 +30,7 @@ namespace Singularity.Keyring {
         public signal void collection_deleted (GLib.ObjectPath collection);
         public signal void collection_changed (GLib.ObjectPath collection);
 
-        public SecretService (DBusConnection conn, Gtk.Application gtk_app) {
+        public SecretService (DBusConnection conn, Sit.Application gtk_app) {
             _conn               = conn;
             _gtk_app            = gtk_app;
             _store              = new Store ();

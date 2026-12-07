@@ -4,7 +4,7 @@
 // then owns "org.freedesktop.secrets" on the session bus.
 
 using GLib;
-using Gtk;
+using Sit;
 
 static Singularity.Keyring.SecretService? service_instance = null;
 

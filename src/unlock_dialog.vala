@@ -5,7 +5,7 @@
 //   UNLOCK  - existing keyring, one passphrase entry.
 
 using GLib;
-using Gtk;
+using Sit;
 
 namespace Singularity.Keyring {
 
@@ -21,12 +21,12 @@ namespace Singularity.Keyring {
             public Waiter (owned UnlockResult cb) { this.cb = (owned) cb; }
         }
 
-        private Gtk.Application _app;
+        private Sit.Application _app;
         private Singularity.Widgets.AppDialog? _win = null;
         private GLib.List<Waiter> _waiters = new GLib.List<Waiter> ();
         private UnlockVerify? _verify = null;
 
-        public UnlockDialog (Gtk.Application app) {
+        public UnlockDialog (Sit.Application app) {
             _app = app;
         }
 
