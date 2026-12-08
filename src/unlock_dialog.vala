@@ -65,8 +65,8 @@ namespace Singularity.Keyring {
             header.append (heading);
 
             var body = new Label (mode == Mode.CREATE
-                ? _("Apps keep passwords and keys in your keyring. Choose a passphrase to encrypt it; you will need it to unlock the keyring later.")
-                : _("Enter your keyring passphrase to unlock it."));
+                ? _("The keyring stores app passwords and keys. This passphrase encrypts and unlocks it.")
+                : _("Enter the keyring passphrase."));
             body.add_css_class ("dim-label");
             body.wrap = true;
             body.justify = Justification.CENTER;
