@@ -6,6 +6,8 @@
  * XChaCha20-Poly1305 secretstream) for on-disk encryption.
  */
 
+#define _GNU_SOURCE
+
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
