@@ -144,6 +144,7 @@ test "names become object paths and file names" {
     discard testFolder()
     expect(collectionName("My Keys/2.0") == "my-keys20")
     expect(collectionName("..") == "keyring")
+    expect(collectionName("ÉTÉ Ö") == "été-ö")
     expect(collectionName("Master") == "master-1")
     expect(sessionIdOf("/org/freedesktop/secrets/session/12") == "12")
 }

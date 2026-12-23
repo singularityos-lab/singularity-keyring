@@ -226,7 +226,7 @@ fn UnlockCollection(name String) bool {
     true
 }
 
-/// Takes the items off the bus and wipes them from memory.
+/// Takes the items off the bus and drops them from memory.
 fn LockCollection(name String) void {
     discard changeCollection(name, fn(&state SecretCollection) void capture(name) {
         if state.locked return

@@ -239,7 +239,7 @@ fn OpenSession(algorithm String, input sinty.Variant) Result<OpenedSession, Prob
 
 /// File name of a new collection, from its label.
 fn collectionName(label String) String {
-    var name = texts.Replace(texts.Replace(texts.Replace(gio.AsciiStrdown(label), " ", "-"), "/", ""), ".", "")
+    var name = texts.Replace(texts.Replace(texts.Replace(gio.Utf8Strdown(label), " ", "-"), "/", ""), ".", "")
     if name == "" { name = "keyring" }
     const base = text.Copy(name)
     var suffix i64 = 1
