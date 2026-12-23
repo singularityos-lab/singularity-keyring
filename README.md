@@ -9,13 +9,10 @@ A Secret Service daemon for the Singularity Desktop.
 ## Requirements
 
 - [Meson](https://mesonbuild.com/) ≥ 0.59
-- [Vala](https://vala.dev/) compiler
-- GTK4
-- GLib / GIO 2.0
-- json-glib-1.0
+- [Foundation](https://github.com/foundation-lang) SDK
+- [sit](https://github.com/singularityos-lab/sit) and [libsinty](https://github.com/singularityos-lab/libsinty), found in `../libsinty-own`
 - libgcrypt
 - libsodium
-- [libsingularity](https://github.com/singularityos-lab/libsingularity)
 
 ## Build & Install
 
@@ -24,6 +21,9 @@ meson setup build
 meson compile -C build
 meson install -C build
 ```
+
+`-Dfoundation_binary=PATH` installs a program that is already built.
+`-Dlegacy_vala=true` builds the Vala sources kept in `legacy`.
 
 ## License
 

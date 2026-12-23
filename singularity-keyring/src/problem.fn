@@ -1,0 +1,29 @@
+package main
+
+import std.format
+import std.text
+
+/// Why a call is refused, as it goes over the bus.
+struct Problem {
+    /// The D-Bus error name.
+    Name String
+    Message String
+}
+
+fn failedProblem(message String) Problem {
+    Problem { Name = "org.freedesktop.DBus.Error.Failed" Message = text.Copy(message) }
+}
+
+/// A GIOError without a registered D-Bus name, as GDBus sends it.
+fn ioProblem(code i32, message String) Problem {
+    Problem {
+        Name = "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code" + format.I64(i64.From(code))
+        Message = text.Copy(message)
+    }
+}
+
+fn invalidDataProblem(message String) Problem { ioProblem(13, message) }
+
+fn permissionProblem(message String) Problem { ioProblem(14, message) }
+
+fn logDomain() String { "sk-keyring" }

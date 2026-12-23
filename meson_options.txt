@@ -1,0 +1,4 @@
+option('foundation_binary', type: 'string', value: '',
+  description: 'Program already built from the Foundation sources')
+option('legacy_vala', type: 'boolean', value: false,
+  description: 'Build the Vala sources kept in legacy')

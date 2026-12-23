@@ -1,0 +1,49 @@
+package main
+
+import linux
+import sinty
+import sinty.i18n
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn wakeCode() u64 { 1 }
+
+fn lostCode() u64 { 2 }
+
+fn main(args [String]) i32 {
+    discard linux.IgnoreBrokenPipes()
+    i18n.SetLocale("singularity-keyring", i18n.ProgramLocaleDirectory())
+    const identifier = "dev.sinty.keyring"
+    const runtime = sinty.Start(identifier, "")
+    const emitter = runtime.Emitter()
+    const application = sinty.NewApplication(identifier, runtime.Emitter(), true, wakeCode(), wakeCode())
+    application.Native.SetFlags(sit.ApplicationFlagsIsService())
+    var program = texts.NewList()
+    program.Append("singularity-keyring")
+    for argument in args { program.Append(text.Copy(argument)) }
+    sinty.RunApplication($application, program, fn(application sinty.Application) i32 capture($runtime, emitter) {
+        UseApplication(application.Native)
+        OpenStore(KeyringFolder())
+        ExportService() else problem {
+            gio.Warning(logDomain(), "Failed to register: " + problem)
+            return 1
+        }
+        InitService() else problem {
+            gio.Warning(logDomain(), "Failed to register: " + problem)
+            return 1
+        }
+        const bus = sinty.SessionBus() else { return 1 }
+        const owner = bus.OwnNameWith("org.freedesktop.secrets", 0, fn() void capture(emitter) {
+            gio.Warning(logDomain(), "singularity-keyring: lost bus name 'org.freedesktop.secrets'")
+            emitter.Emit(lostCode())
+        })
+        while true {
+            const event = runtime.Next() else { break }
+            if event.Code == lostCode() break
+        }
+        discard owner
+        0
+    })
+}

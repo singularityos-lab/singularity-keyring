@@ -1,0 +1,249 @@
+package main
+
+import std.bytes
+import texts
+
+extern c fn initialiseCrypto() void as sk_crypto_init
+extern c fn cryptoInput(size u64) *u8 as sk_input
+extern c fn cryptoInputFree(data *u8, size u64) void as sk_input_free
+extern c fn cryptoRandom(size u64) u64 as sk_random
+extern c fn cryptoInputAt(data *u8, offset u64) *u8 as sk_input_at
+extern c fn keyNew() u64 as sk_key_new
+extern c fn keyFree(key u64) void as sk_key_free
+extern c fn keyClear(key u64) void as sk_key_clear
+extern c fn keyEmpty(key u64) i32 as sk_key_empty
+extern c fn keySame(first u64, second u64) i32 as sk_key_same
+extern c fn keySet(key u64, data *const u8, size u64) i32 as sk_key_set
+extern c fn keyRandom(key u64, size u64) i32 as sk_key_random
+extern c fn keyCopy(key u64) u64 as sk_key_copy
+extern c fn keyDerive(key u64, input *const u8, salt u64, passphrase u64) i32 as sk_key_derive
+extern c fn keyLoad(key u64, path *const u8) i32 as sk_key_load
+extern c fn keyRun(operation i32, key u64, input *const u8, first u64, second u64) u64 as sk_key_run
+extern c fn cryptoResultData(handle u64) *const u8 as sk_result_data
+extern c fn cryptoResultSize(handle u64) u64 as sk_result_size
+extern c fn cryptoResultFree(handle u64) void as sk_result_free
+extern c fn cryptoPairNew() u64 as sk_pair_new
+extern c fn cryptoPairPublic(pair u64) u64 as sk_pair_public
+extern c fn cryptoPairSession(pair u64, key u64, peer *const u8, size u64) i32 as sk_pair_session
+extern c fn cryptoPairFree(pair u64) void as sk_pair_free
+extern c fn pathEncrypted(path *const u8) i32 as sk_path_encrypted
+
+fn byteCount(data bytes.Bytes) u64 {
+    const size = data.Len() else { 0 }
+    size
+}
+
+fn noBytes() own bytes.Bytes { bytes.FromText("") }
+
+fn copyBytes(data bytes.Bytes) own bytes.Bytes {
+    const copied = data.Copy() else { return noBytes() }
+    copied
+}
+
+/// Prepares libsodium and libgcrypt.
+fn InitCrypto() void {
+    // SAFETY: the call takes no arguments and may be repeated.
+    unsafe { initialiseCrypto() }
+}
+
+/// Takes a native result, which is wiped before it is freed; None when the operation failed.
+fn takeResult(handle u64) Option<own bytes.Bytes> {
+    if handle == 0 return .None
+    // SAFETY: the handle is live until the free below and is used once.
+    unsafe {
+        const copied = bytes.CopyFromRaw(cryptoResultData(handle), cryptoResultSize(handle))
+        cryptoResultFree(handle)
+        match copied {
+            Ok(data): { return .Some(data) }
+            Err(_): { return .None }
+        }
+    }
+    .None
+}
+
+/// Two parts laid one after the other in native memory, which is wiped before it is freed.
+struct wipedInput {
+    data *u8
+    size u64
+
+    fn drop(&self) void {
+        // SAFETY: the buffer is freed once, here.
+        unsafe { cryptoInputFree(self.data, self.size) }
+    }
+}
+
+fn newWipedInput(first bytes.Bytes, second bytes.Bytes) own wipedInput {
+    const a = byteCount(first)
+    const b = byteCount(second)
+    // SAFETY: the buffer has room for both parts.
+    unsafe {
+        const data = cryptoInput(a + b)
+        match first.CopyToRaw(data, a) {
+            Ok: {}
+            Err(_): {}
+        }
+        match second.CopyToRaw(cryptoInputAt(data, a), b) {
+            Ok: {}
+            Err(_): {}
+        }
+        return own wipedInput { data = data size = a + b }
+    }
+}
+
+/// A key of 16 or 32 bytes in locked memory of its own, wiped when it is cleared or dropped.
+struct SecretKey {
+    handle u64
+
+    /// Wipes the key where it lies.
+    fn Clear(self) void {
+        // SAFETY: the handle lives until it is dropped.
+        unsafe { keyClear(self.handle) }
+    }
+
+    /// Tells whether every byte of the key memory is zero.
+    fn Empty(self) bool {
+        var empty = false
+        // SAFETY: the handle lives until it is dropped.
+        unsafe { empty = keyEmpty(self.handle) != 0 }
+        empty
+    }
+
+    /// Compares two keys in constant time.
+    fn Same(self, other SecretKey) bool {
+        var same = false
+        // SAFETY: both handles live across the call.
+        unsafe { same = keySame(self.handle, other.handle) != 0 }
+        same
+    }
+
+    /// A copy of the key for the login file.
+    fn Export(self) Option<own bytes.Bytes> {
+        var result u64 = 0
+        // SAFETY: the handle lives until it is dropped.
+        unsafe { result = keyCopy(self.handle) }
+        takeResult(result)
+    }
+
+    fn run(self, operation i32, first bytes.Bytes, second bytes.Bytes) Option<own bytes.Bytes> {
+        const input = newWipedInput(first, second)
+        var result u64 = 0
+        // SAFETY: the key and the input live across the call.
+        unsafe { result = keyRun(operation, self.handle, input.data, byteCount(first), byteCount(second)) }
+        takeResult(result)
+    }
+
+    /// Encrypts data for the disk as one final XChaCha20-Poly1305 stream chunk.
+    fn Seal(self, plain bytes.Bytes) Option<own bytes.Bytes> { self.run(1, plain, noBytes()) }
+
+    /// Opens what Seal made; None when the key is wrong or a byte was changed.
+    fn Open(self, blob bytes.Bytes) Option<own bytes.Bytes> { self.run(2, blob, noBytes()) }
+
+    /// Encrypts with AES-128-CBC and PKCS#7 padding.
+    fn EncryptAes(self, iv bytes.Bytes, plain bytes.Bytes) Option<own bytes.Bytes> { self.run(3, iv, plain) }
+
+    /// Decrypts what EncryptAes made; None when the padding is not valid.
+    fn DecryptAes(self, iv bytes.Bytes, sealed bytes.Bytes) Option<own bytes.Bytes> { self.run(4, iv, sealed) }
+
+    fn drop(&self) void {
+        // SAFETY: the memory is wiped and freed once, here.
+        unsafe { keyFree(self.handle) }
+    }
+}
+
+/// The absence of a key; nothing can be encrypted with it.
+fn NoKey() own SecretKey { own SecretKey { handle = 0 } }
+
+fn emptyKey() own SecretKey {
+    var handle u64 = 0
+    // SAFETY: the native side returns fresh zeroed memory or 0.
+    unsafe { handle = keyNew() }
+    own SecretKey { handle = handle }
+}
+
+/// A random key of 16 or 32 bytes.
+fn RandomKey(size u64) Option<own SecretKey> {
+    const key = emptyKey()
+    var made = false
+    // SAFETY: the key lives across the call.
+    unsafe { made = keyRandom(key.handle, size) != 0 }
+    if !made return .None
+    .Some(key)
+}
+
+/// Derives the 32 byte key of a passphrase with Argon2id.
+fn DeriveKey(passphrase String, salt bytes.Bytes) Option<own SecretKey> {
+    const words = bytes.FromText(passphrase)
+    const input = newWipedInput(salt, words)
+    const key = emptyKey()
+    var made = false
+    // SAFETY: the key and the input live across the call.
+    unsafe { made = keyDerive(key.handle, input.data, byteCount(salt), byteCount(words)) != 0 }
+    if !made return .None
+    .Some(key)
+}
+
+/// Reads the key kept in the login file; None when it is missing or not one.
+fn LoadLoginKey(path String) Option<own SecretKey> {
+    const native = texts.NewCText(path)
+    const key = emptyKey()
+    var made = false
+    // SAFETY: the path text and the key live across the call.
+    unsafe { made = keyLoad(key.handle, native.Pointer()) != 0 }
+    if !made return .None
+    .Some(key)
+}
+
+/// Random bytes from libsodium, at most 64.
+fn RandomBytes(size u64) Option<own bytes.Bytes> {
+    var handle u64 = 0
+    // SAFETY: the native side owns its buffer and returns a fresh result.
+    unsafe { handle = cryptoRandom(size) }
+    takeResult(handle)
+}
+
+/// Tells whether the directory is encrypted by fscrypt, so that it opens only with the login.
+fn PathEncrypted(path String) bool {
+    const native = texts.NewCText(path)
+    var encrypted = false
+    // SAFETY: the path text lives across the call.
+    unsafe { encrypted = pathEncrypted(native.Pointer()) != 0 }
+    encrypted
+}
+
+/// One side of a Diffie-Hellman exchange in the MODP-2048 group.
+struct KeyPair {
+    handle u64
+
+    /// The public key, 256 bytes in network order.
+    fn Public(self) Option<own bytes.Bytes> {
+        var result u64 = 0
+        // SAFETY: the pair lives until it is dropped.
+        unsafe { result = cryptoPairPublic(self.handle) }
+        takeResult(result)
+    }
+
+    /// The AES key both sides derive with HKDF-SHA256 from the secret shared with the owner of a public key.
+    fn SessionKey(self, peer bytes.Bytes) Result<own SecretKey, String> {
+        const input = newWipedInput(peer, noBytes())
+        const key = emptyKey()
+        var failure = 1
+        // SAFETY: the pair, the key and the input live across the call.
+        unsafe { failure = cryptoPairSession(self.handle, key.handle, input.data, input.size) }
+        if failure == 1 return .Err("DH shared failed")
+        if failure != 0 return .Err("HKDF failed")
+        .Ok(key)
+    }
+
+    fn drop(&self) void {
+        // SAFETY: the pair is freed once, here.
+        unsafe { cryptoPairFree(self.handle) }
+    }
+}
+
+fn NewKeyPair() Option<own KeyPair> {
+    var handle u64 = 0
+    // SAFETY: the native side returns a fresh pair or 0.
+    unsafe { handle = cryptoPairNew() }
+    if handle == 0 return .None
+    .Some(own KeyPair { handle = handle })
+}

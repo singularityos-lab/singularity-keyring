@@ -1,0 +1,494 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn servicePath() String { "/org/freedesktop/secrets" }
+
+fn serviceInterface() String { "org.freedesktop.Secret.Service" }
+
+fn aliasPrefix() String { "/org/freedesktop/secrets/aliases/" }
+
+fn serviceXml() String {
+    "<node><interface name='org.freedesktop.Secret.Service'>" +
+        "<method name='Init'/>" +
+        "<method name='OpenSession'><arg type='s' name='algorithm' direction='in'/><arg type='v' name='input' direction='in'/>" +
+        "<arg type='v' name='output' direction='out'/><arg type='o' name='result' direction='out'/></method>" +
+        "<method name='CreateCollection'><arg type='a{sv}' name='properties' direction='in'/>" +
+        "<arg type='s' name='alias' direction='in'/><arg type='o' name='collection_path' direction='out'/>" +
+        "<arg type='o' name='prompt' direction='out'/></method>" +
+        "<method name='SearchItems'><arg type='a{ss}' name='attributes' direction='in'/>" +
+        "<arg type='ao' name='unlocked' direction='out'/><arg type='ao' name='locked' direction='out'/></method>" +
+        "<method name='Unlock'><arg type='ao' name='objects' direction='in'/>" +
+        "<arg type='ao' name='unlocked' direction='out'/><arg type='o' name='prompt' direction='out'/></method>" +
+        "<method name='Lock'><arg type='ao' name='objects' direction='in'/>" +
+        "<arg type='ao' name='locked' direction='out'/><arg type='o' name='prompt' direction='out'/></method>" +
+        "<method name='GetSecrets'><arg type='ao' name='items' direction='in'/><arg type='o' name='session' direction='in'/>" +
+        "<arg type='a{o(oayays)}' name='result' direction='out'/></method>" +
+        "<method name='ReadAlias'><arg type='s' name='name' direction='in'/><arg type='o' name='result' direction='out'/></method>" +
+        "<method name='SetAlias'><arg type='s' name='name' direction='in'/>" +
+        "<arg type='o' name='collection_path' direction='in'/></method>" +
+        "<property type='ao' name='Collections' access='read'/>" +
+        "<signal name='CollectionCreated'><arg type='o' name='collection'/></signal>" +
+        "<signal name='CollectionDeleted'><arg type='o' name='collection'/></signal>" +
+        "<signal name='CollectionChanged'><arg type='o' name='collection'/></signal>" +
+        "</interface></node>"
+}
+
+struct secretAlias {
+    target String
+    held Option<own sinty.Export>
+}
+
+struct serviceState {
+    aliases col.Map<secretAlias>
+    sessionCounter u64
+    promptCounter u64
+    held Option<own sinty.Export>
+}
+
+@threadlocal
+var secrets serviceState = serviceState {
+    aliases = col.NewMap<secretAlias>()
+    sessionCounter = 0
+    promptCounter = 0
+    held = .None
+}
+
+fn emitService(event String, path String) void {
+    const bus = sinty.SessionBus() else { return }
+    bus.Emit(servicePath(), serviceInterface(), event, sinty.VariantTuple1(sinty.VariantObjectPath(path)))
+}
+
+/// Puts the Secret Service on the bus.
+fn ExportService() Result<void, String> {
+    const bus = sinty.SessionBusResult() else problem { return .Err(problem) }
+    const made = bus.Export(servicePath(), serviceXml(), serviceInterface(),
+        fn(call sinty.Invocation, parameters sinty.Variant) void { answerService(call, parameters) }) else problem {
+        return .Err(problem)
+    }
+    var pending Option<own sinty.Export> = .Some(made)
+    secrets.Edit(fn(&state serviceState) void capture(&pending) { state.held = replace pending with .None })
+    .Ok
+}
+
+/// Adds the collections on the disk and the login one, then opens them when the login allows it.
+fn InitService() Result<void, String> {
+    InitCrypto()
+    const names = StoredCollections()
+    var index = 0
+    while index < names.Len() {
+        RegisterCollection(names.At(index)) else problem { return .Err(problem) }
+        index += 1
+    }
+    if !HasCollection("login") { RegisterCollection("login") else problem { return .Err(problem) } }
+    setAliasTarget("default", "/org/freedesktop/secrets/collection/login")
+    if UnlockWithLogin() { unlockEvery() }
+    .Ok
+}
+
+fn unlockEvery() void {
+    const names = CollectionNames()
+    var index = 0
+    while index < names.Len() {
+        discard UnlockCollection(col.TextAt(names, index))
+        index += 1
+    }
+}
+
+fn aliasTarget(name String) String {
+    var target = ""
+    secrets.With(fn(state serviceState) void capture(name, &target) {
+        discard state.aliases.Visit(name, fn(entry secretAlias) void capture(&target) { target = text.Copy(entry.target) })
+    })
+    target
+}
+
+fn removeAlias(name String) void {
+    const gone = secrets.Edit(fn(&state serviceState) Option<secretAlias> capture(name) { state.aliases.Remove(name) })
+    discard gone
+}
+
+/// Points an alias at a collection and answers for it at the path of the alias.
+fn setAliasTarget(name String, target String) void {
+    removeAlias(name)
+    var held Option<own sinty.Export> = .None
+    const collection = CollectionAt(target)
+    if collection != "" {
+        match sinty.SessionBus() {
+            Some(bus): match exportCollection(bus, collection, aliasPrefix() + name) {
+                Ok(made): { held = .Some(made) }
+                Err(problem): gio.Warning(logDomain(), "alias '" + name + "' export failed: " + problem)
+            }
+            None: {}
+        }
+    }
+    secrets.Edit(fn(&state serviceState) void capture(name, target, &held) {
+        state.aliases.Set(name, secretAlias { target = text.Copy(target) held = replace held with .None })
+    })
+}
+
+fn aliasesOf(path String) texts.List {
+    var names = texts.NewList()
+    secrets.With(fn(state serviceState) void capture(path, &names) {
+        state.aliases.Each(fn(name String, entry secretAlias) void capture(path, &names) {
+            if text.Equal(entry.target, path) { names.Append(text.Copy(name)) }
+        })
+    })
+    names
+}
+
+/// Paths of the aliases a collection answers at.
+fn AliasPathsOf(collection String) texts.List {
+    const path = collectionPath(collection)
+    var paths = texts.NewList()
+    secrets.With(fn(state serviceState) void capture(path, &paths) {
+        state.aliases.Each(fn(name String, entry secretAlias) void capture(path, &paths) {
+            if text.Equal(entry.target, path) && !entry.held.IsNone() { paths.Append(aliasPrefix() + name) }
+        })
+    })
+    paths
+}
+
+fn DropAliasesOf(path String) void {
+    const names = aliasesOf(path)
+    var index = 0
+    while index < names.Len() {
+        removeAlias(names.At(index))
+        index += 1
+    }
+}
+
+/// Follows an alias at the start of a path.
+fn resolvePath(path String) String {
+    if !text.StartsWith(path, aliasPrefix()) return text.Copy(path)
+    const rest = texts.Slice(path, text.ByteLen(aliasPrefix()), text.ByteLen(path))
+    const slash = text.Find(rest, "/") else { text.ByteLen(rest) }
+    const target = aliasTarget(texts.Slice(rest, 0, slash))
+    if target == "" return text.Copy(path)
+    target + texts.Slice(rest, slash, text.ByteLen(rest))
+}
+
+/// Tells whether a path is a collection, one of its items, or an alias of either.
+fn covers(collection String, path String) bool {
+    const ownPath = collectionPath(collection)
+    const resolved = resolvePath(path)
+    resolved == ownPath || text.StartsWith(resolved, ownPath + "/")
+}
+
+fn openObjects(objects texts.List) texts.List {
+    const names = CollectionNames()
+    var opened = texts.NewList()
+    var index = 0
+    while index < objects.Len() {
+        const path = objects.At(index)
+        index += 1
+        var covered = false
+        var position = 0
+        while position < names.Len() {
+            const name = col.TextAt(names, position)
+            position += 1
+            if !CollectionLocked(name) && covers(name, path) { covered = true }
+        }
+        if covered { opened.Append(text.Copy(path)) }
+    }
+    opened
+}
+
+/// Opens every collection and gives the objects that are open now.
+fn unlockAll(objects texts.List) texts.List {
+    unlockEvery()
+    openObjects(objects)
+}
+
+struct OpenedSession {
+    Output sinty.Variant
+    Path String
+}
+
+fn OpenSession(algorithm String, input sinty.Variant) Result<OpenedSession, Problem> {
+    const id = format.U64(secrets.Edit(fn(&state serviceState) u64 {
+        const next = state.sessionCounter
+        state.sessionCounter = next + 1
+        next
+    }))
+    const path = "/org/freedesktop/secrets/session/" + id
+    if algorithm == "plain" {
+        OpenSessionObject(id, NewPlainSession(path)) else problem { return .Err(problem) }
+        return .Ok(OpenedSession { Output = sinty.VariantText("") Path = path })
+    }
+    if algorithm != "dh-ietf" {
+        return .Err(Problem {
+            Name = "org.freedesktop.DBus.Error.NotSupported"
+            Message = "Algorithm '" + algorithm + "' is not supported; use 'plain' or 'dh-ietf'."
+        })
+    }
+    if !input.Is("ay") {
+        return .Err(Problem { Name = "org.freedesktop.DBus.Error.InvalidArgs" Message = "dh-ietf input must be ay" })
+    }
+    const pair = NewKeyPair() else { return .Err(failedProblem("DH keypair failed")) }
+    const public = pair.Public() else { return .Err(failedProblem("DH keypair failed")) }
+    const key = pair.SessionKey(sinty.VariantBytes(input)) else problem { return .Err(failedProblem(problem)) }
+    OpenSessionObject(id, NewEncryptedSession(path, $key)) else problem { return .Err(problem) }
+    .Ok(OpenedSession { Output = sinty.VariantByteString(public) Path = path })
+}
+
+/// File name of a new collection, from its label.
+fn collectionName(label String) String {
+    var name = texts.Replace(texts.Replace(texts.Replace(gio.AsciiStrdown(label), " ", "-"), "/", ""), ".", "")
+    if name == "" { name = "keyring" }
+    const base = text.Copy(name)
+    var suffix i64 = 1
+    while name == "master" || HasCollection(name) || CollectionExists(name) {
+        name = base + "-" + format.I64(suffix)
+        suffix += 1
+    }
+    name
+}
+
+fn CreateCollection(properties sinty.Variant, alias String) Result<String, Problem> {
+    if alias != "" {
+        const known = aliasTarget(alias)
+        if known != "" return .Ok(known)
+    }
+    const label = properties.LookupText("org.freedesktop.Secret.Collection.Label", "New Keyring")
+    const name = collectionName(label)
+    if !MasterUnlocked() return .Err(failedProblem("keyring is locked; call Unlock() first"))
+    SaveCollection(name, NewCollectionData(label)) else problem { return .Err(problem) }
+    RegisterCollection(name) else problem { return .Err(failedProblem(problem)) }
+    if !UnlockCollection(name) return .Err(failedProblem("Could not initialise collection"))
+    const path = collectionPath(name)
+    if alias != "" { setAliasTarget(alias, path) }
+    emitService("CollectionCreated", path)
+    .Ok(path)
+}
+
+fn searchEvery(wanted col.Map<String>) sinty.Variant {
+    var opened = texts.NewList()
+    var closed = texts.NewList()
+    const names = CollectionNames()
+    var index = 0
+    while index < names.Len() {
+        const name = col.TextAt(names, index)
+        index += 1
+        if CollectionLocked(name) {
+            closed.Append(collectionPath(name))
+            continue
+        }
+        const found = SearchCollection(name, wanted)
+        var position = 0
+        while position < found.Len() {
+            opened.Append(found.At(position))
+            position += 1
+        }
+    }
+    sinty.VariantTuple2(pathsVariant(opened), pathsVariant(closed))
+}
+
+/// Searches every collection, asking for the passphrase first when the keyring is locked.
+fn searchItems(call sinty.Invocation, attributes sinty.Variant) void {
+    if MasterUnlocked() || !MasterExists() {
+        call.Return(searchEvery(attributesOf(attributes)))
+        return
+    }
+    const reply = call.DeferReply()
+    const wanted = attributes.Copy()
+    AskPassphrase(.Unlock, fn(answer Passphrase) void capture($reply, $wanted) {
+        if answer.Accepted && !MasterUnlocked() { discard UnlockMaster(answer.Text) }
+        if MasterUnlocked() { unlockEvery() }
+        reply(.Ok(searchEvery(attributesOf(wanted))))
+    })
+}
+
+struct UnlockAnswer {
+    Open texts.List
+    Prompt String
+}
+
+/// Opens the collections of the given objects; when the keyring is locked, gives a prompt that does it.
+fn UnlockObjects(objects texts.List) Result<UnlockAnswer, Problem> {
+    const names = CollectionNames()
+    var closed = col.NewVec<String>()
+    var index = 0
+    while index < names.Len() {
+        const name = col.TextAt(names, index)
+        index += 1
+        var position = 0
+        while position < objects.Len() {
+            if CollectionLocked(name) && covers(name, objects.At(position)) {
+                closed.Push(text.Copy(name))
+                break
+            }
+            position += 1
+        }
+    }
+    if MasterUnlocked() {
+        var position = 0
+        while position < closed.Len() {
+            discard UnlockCollection(col.TextAt(closed, position))
+            position += 1
+        }
+        return .Ok(UnlockAnswer { Open = openObjects(objects) Prompt = "/" })
+    }
+    const already = openObjects(objects)
+    if closed.Len() == 0 return .Ok(UnlockAnswer { Open = already Prompt = "/" })
+    const id = format.U64(secrets.Edit(fn(&state serviceState) u64 {
+        const next = state.promptCounter
+        state.promptCounter = next + 1
+        next
+    }))
+    const path = "/org/freedesktop/secrets/prompt/" + id
+    const mode DialogMode = if MasterExists() { .Unlock } else { .Create }
+    OpenPrompt(id, path, mode, objects) else problem { return .Err(problem) }
+    .Ok(UnlockAnswer { Open = already Prompt = path })
+}
+
+/// Locks the collections of the given objects, all of them when none is given; the key goes with the last one.
+fn LockObjects(objects texts.List) texts.List {
+    const names = CollectionNames()
+    var closed = texts.NewList()
+    var opened = false
+    var index = 0
+    while index < names.Len() {
+        const name = col.TextAt(names, index)
+        index += 1
+        if CollectionLocked(name) continue
+        var wanted = objects.Len() == 0
+        var position = 0
+        while position < objects.Len() {
+            if covers(name, objects.At(position)) { wanted = true }
+            position += 1
+        }
+        if !wanted {
+            opened = true
+            continue
+        }
+        LockCollection(name)
+        closed.Append(collectionPath(name))
+    }
+    if !opened { PurgeMaster() }
+    closed
+}
+
+/// The secrets of the items that are open, as a{o(oayays)}.
+fn GetSecrets(items texts.List, session String) sinty.Variant {
+    var all = sinty.NewVariantBuilder("a{o(oayays)}")
+    const names = CollectionNames()
+    var index = 0
+    while index < items.Len() {
+        const path = items.At(index)
+        index += 1
+        const resolved = resolvePath(path)
+        var position = 0
+        while position < names.Len() {
+            const name = col.TextAt(names, position)
+            position += 1
+            const prefix = collectionPath(name) + "/"
+            if CollectionLocked(name) || !text.StartsWith(resolved, prefix) continue
+            const id = texts.Slice(resolved, text.ByteLen(prefix), text.ByteLen(resolved))
+            const secret = SecretVariant(name, id, session) else { continue }
+            var entry = sinty.NewVariantBuilder("{o(oayays)}")
+            entry.Add(sinty.VariantObjectPath(path))
+            entry.Add(secret)
+            all.Add(entry.End())
+        }
+    }
+    all.End()
+}
+
+fn SetAlias(name String, path String) Result<void, Problem> {
+    if path == "/" {
+        removeAlias(name)
+        return .Ok
+    }
+    if CollectionAt(path) == "" return .Err(failedProblem("No collection at path '" + path + "'"))
+    setAliasTarget(name, path)
+    .Ok
+}
+
+fn everyCollection() sinty.Variant {
+    const names = CollectionNames()
+    var paths = texts.NewList()
+    var index = 0
+    while index < names.Len() {
+        paths.Append(collectionPath(col.TextAt(names, index)))
+        index += 1
+    }
+    pathsVariant(paths)
+}
+
+fn answerService(call sinty.Invocation, parameters sinty.Variant) void {
+    if call.Method == "Init" {
+        InitService() else problem {
+            const refusal = ioProblem(2, problem)
+            call.Fail(refusal.Name, refusal.Message)
+            return
+        }
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "OpenSession" {
+        const opened = OpenSession(parameters.At(0).Text(), parameters.At(1).Unboxed()) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        call.Return(sinty.VariantTuple2(sinty.VariantBoxed(opened.Output), sinty.VariantObjectPath(opened.Path)))
+        return
+    }
+    if call.Method == "CreateCollection" {
+        const path = CreateCollection(parameters.At(0), parameters.At(1).Text()) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        call.Return(sinty.VariantTuple2(sinty.VariantObjectPath(path), sinty.VariantObjectPath("/")))
+        return
+    }
+    if call.Method == "SearchItems" {
+        searchItems(call, parameters.At(0))
+        return
+    }
+    if call.Method == "Unlock" {
+        const answer = UnlockObjects(parameters.At(0).Strings()) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        call.Return(sinty.VariantTuple2(pathsVariant(answer.Open), sinty.VariantObjectPath(answer.Prompt)))
+        return
+    }
+    if call.Method == "Lock" {
+        call.Return(sinty.VariantTuple2(pathsVariant(LockObjects(parameters.At(0).Strings())), sinty.VariantObjectPath("/")))
+        return
+    }
+    if call.Method == "GetSecrets" {
+        call.Return(sinty.VariantTuple1(GetSecrets(parameters.At(0).Strings(), parameters.At(1).Text())))
+        return
+    }
+    if call.Method == "ReadAlias" {
+        const target = aliasTarget(parameters.At(0).Text())
+        call.Return(sinty.VariantTuple1(sinty.VariantObjectPath(if target == "" { "/" } else { target })))
+        return
+    }
+    if call.Method == "SetAlias" {
+        SetAlias(parameters.At(0).Text(), parameters.At(1).Text()) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "Get" {
+        call.Return(sinty.VariantTuple1(sinty.VariantBoxed(everyCollection())))
+        return
+    }
+    if call.Method == "GetAll" {
+        var all = sinty.NewVariantBuilder("a{sv}")
+        all.AddEntry("Collections", everyCollection())
+        call.ReturnPropertiesAll(all.End())
+        return
+    }
+    call.FailUnknownMethod()
+}

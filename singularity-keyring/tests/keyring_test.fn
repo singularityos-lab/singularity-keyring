@@ -1,0 +1,230 @@
+package main
+
+import linux
+import sinty.collections as col
+import sit.gio as gio
+import std.bytes
+import std.text
+
+fn testFolder() String {
+    const folder = gio.BuildFilename(gio.GetTmpDir(), "keyring-test-" + gio.UuidStringRandom())
+    OpenStore(folder)
+    folder
+}
+
+fn sampleData() CollectionData {
+    var data = NewCollectionData("Sample \"one\"")
+    var first = NewItemData("a1")
+    first.Label = "Mail"
+    first.Attributes.Set("server", "example.invalid")
+    first.Attributes.Set("user", "ada")
+    first.Secret = bytes.FromText("not a real secret")
+    data.Items.Push(first)
+    data.Items.Push(NewItemData("b2"))
+    data
+}
+
+fn loaded(name String) Option<CollectionData> {
+    const found = LoadCollection(name) else { return .None }
+    found
+}
+
+test "the stream opens only with its key and untouched" {
+    InitCrypto()
+    const key = RandomKey(32) else { panic("random") }
+    const other = RandomKey(32) else { panic("random") }
+    const blob = key.Seal(bytes.FromText("payload")) else { panic("seal") }
+    const plain = key.Open(blob) else { panic("open") }
+    const value = plain.Text() else { "" }
+    expect(value == "payload")
+    expect(other.Open(blob).IsNone())
+    expect(key.Open(sliceOf(blob, 0, byteCount(blob) - 1)).IsNone())
+}
+
+test "both sides of an exchange derive the same key" {
+    InitCrypto()
+    const ours = NewKeyPair() else { panic("pair") }
+    const theirs = NewKeyPair() else { panic("pair") }
+    const ourPublic = ours.Public() else { panic("public") }
+    const theirPublic = theirs.Public() else { panic("public") }
+    expect(byteCount(ourPublic) == 256)
+    const firstKey = ours.SessionKey(theirPublic) else { panic("key") }
+    const secondKey = theirs.SessionKey(ourPublic) else { panic("key") }
+    const raw = firstKey.Export() else { panic("export") }
+    expect(byteCount(raw) == 16)
+    expect(firstKey.Same(secondKey))
+    const strangers = NewKeyPair() else { panic("pair") }
+    const third = strangers.SessionKey(ourPublic) else { panic("key") }
+    expect(!firstKey.Same(third))
+}
+
+test "an encrypted session gives back what it wrapped" {
+    InitCrypto()
+    const key = RandomKey(16) else { panic("random") }
+    const session = NewEncryptedSession("/org/freedesktop/secrets/session/9", key)
+    const sealed = session.Wrap(bytes.FromText("hello")) else { panic("wrap") }
+    expect(byteCount(sealed.Parameters) == 16)
+    expect(byteCount(sealed.Value) == 16)
+    const plain = session.Unwrap(sealed.Parameters, sealed.Value) else { panic("unwrap") }
+    const value = plain.Text() else { "" }
+    expect(value == "hello")
+    var refused = false
+    match session.Unwrap(bytes.FromText("short"), sealed.Value) {
+        Ok(_): {}
+        Err(problem): { refused = problem.Message == "Session.unwrap: bad IV length" }
+    }
+    expect(refused)
+}
+
+test "a keyring opens with its passphrase only" {
+    InitCrypto()
+    const folder = testFolder()
+    expect(!MasterExists())
+    expect(!UnlockMaster("invented"))
+    expect(CreateMaster("invented"))
+    expect(MasterUnlocked())
+    OpenStore(folder)
+    expect(MasterExists())
+    expect(!MasterUnlocked())
+    expect(!UnlockMaster("wrong"))
+    expect(!MasterUnlocked())
+    expect(UnlockMaster("invented"))
+    PurgeMaster()
+    expect(!MasterUnlocked())
+}
+
+test "a collection comes back from the disk as it was" {
+    InitCrypto()
+    discard testFolder()
+    var refused = false
+    match SaveCollection("sample", sampleData()) {
+        Ok: {}
+        Err(problem): { refused = problem.Message == "keyring is locked" }
+    }
+    expect(refused)
+    expect(CreateMaster("invented"))
+    SaveCollection("sample", sampleData()) else problem { panic(problem.Message) }
+    expect(CollectionExists("sample"))
+    const names = StoredCollections()
+    expect(names.Len() == 1)
+    expect(names.At(0) == "sample")
+    const data = loaded("sample") else { panic("load") }
+    expect(data.Label == "Sample \"one\"")
+    expect(data.Items.Len() == 2)
+    data.Items.Visit(0, fn(item ItemData) void {
+        const value = item.Secret.Text() else { "" }
+        expect(value == "not a real secret")
+        expect(item.Kind == "org.freedesktop.Secret.Generic")
+        var wanted = col.NewMap<String>()
+        expect(attributesMatch(item.Attributes, wanted))
+        wanted.Set("user", "ada")
+        expect(attributesMatch(item.Attributes, wanted))
+        wanted.Set("user", "eve")
+        expect(!attributesMatch(item.Attributes, wanted))
+    })
+}
+
+test "a changed file is refused" {
+    InitCrypto()
+    discard testFolder()
+    expect(CreateMaster("invented"))
+    writePrivate(collectionFile("broken"), bytes.FromText("SKD")) else problem { panic(problem) }
+    var message = ""
+    match LoadCollection("broken") {
+        Ok(_): {}
+        Err(problem): { message = text.Copy(problem.Message) }
+    }
+    expect(message == "Invalid keyring header")
+}
+
+test "names become object paths and file names" {
+    expect(collectionPath("login") == "/org/freedesktop/secrets/collection/login")
+    expect(collectionPath("my-keys") == "/org/freedesktop/secrets/collection/my_2dkeys")
+    expect(collectionPath("") == "/org/freedesktop/secrets/collection/_")
+    discard testFolder()
+    expect(collectionName("My Keys/2.0") == "my-keys20")
+    expect(collectionName("..") == "keyring")
+    expect(collectionName("Master") == "master-1")
+    expect(sessionIdOf("/org/freedesktop/secrets/session/12") == "12")
+}
+
+test "a cleared key is zero in memory and opens nothing" {
+    InitCrypto()
+    const key = RandomKey(32) else { panic("random") }
+    const blob = key.Seal(bytes.FromText("payload")) else { panic("seal") }
+    expect(!key.Empty())
+    key.Clear()
+    expect(key.Empty())
+    expect(key.Open(blob).IsNone())
+    expect(key.Seal(bytes.FromText("payload")).IsNone())
+    expect(key.Export().IsNone())
+}
+
+test "purging the master wipes its key and closes the collections" {
+    InitCrypto()
+    discard testFolder()
+    expect(CreateMaster("invented"))
+    SaveCollection("sample", sampleData()) else problem { panic(problem.Message) }
+    expect(!store.With(fn(state storeState) bool { state.master.key.Empty() }))
+    PurgeMaster()
+    expect(store.With(fn(state storeState) bool { state.master.key.Empty() }))
+    var message = ""
+    match LoadCollection("sample") {
+        Ok(_): {}
+        Err(problem): { message = text.Copy(problem.Message) }
+    }
+    expect(message == "keyring is locked")
+    expect(!UnlockMaster("wrong"))
+    expect(store.With(fn(state storeState) bool { state.master.key.Empty() }))
+    expect(UnlockMaster("invented"))
+    const data = loaded("sample") else { panic("load") }
+    expect(data.Items.Len() == 2)
+}
+
+test "a wrong passphrase leaves an open keyring open" {
+    InitCrypto()
+    discard testFolder()
+    expect(CreateMaster("invented"))
+    expect(!UnlockMaster("wrong"))
+    expect(MasterUnlocked())
+    SaveCollection("sample", sampleData()) else problem { panic(problem.Message) }
+}
+
+test "the login file is read only when it is whole" {
+    InitCrypto()
+    const folder = testFolder()
+    const path = gio.BuildFilename(folder, "login.key")
+    expect(LoadLoginKey(path).IsNone())
+    const key = RandomKey(32) else { panic("random") }
+    const raw = key.Export() else { panic("export") }
+    const magic [4]u64 = [83, 75, 76, 49]
+    const whole = fileBytes(magic, raw, noBytes()) else { panic("bytes") }
+    writePrivate(path, whole) else problem { panic(problem) }
+    const read = LoadLoginKey(path) else { panic("load") }
+    expect(read.Same(key))
+    writePrivate(path, sliceOf(whole, 0, 35)) else problem { panic(problem) }
+    expect(LoadLoginKey(path).IsNone())
+    const longer = fileBytes(magic, raw, bytes.FromText("x")) else { panic("bytes") }
+    writePrivate(path, longer) else problem { panic(problem) }
+    expect(LoadLoginKey(path).IsNone())
+}
+
+test "a login key is not used outside a folder encrypted with the login" {
+    InitCrypto()
+    discard testFolder()
+    expect(CreateMaster("invented"))
+    PurgeMaster()
+    expect(!UnlockWithLogin())
+    expect(!MasterUnlocked())
+}
+
+test "files of the keyring are for the owner only" {
+    InitCrypto()
+    const folder = testFolder()
+    expect(CreateMaster("invented"))
+    SaveCollection("sample", sampleData()) else problem { panic(problem.Message) }
+    const master = linux.Status(gio.BuildFilename(folder, "master.skr")) else { panic("stat") }
+    const sample = linux.Status(collectionFile("sample")) else { panic("stat") }
+    expect(master.Mode % 512 == 384)
+    expect(sample.Mode % 512 == 384)
+}

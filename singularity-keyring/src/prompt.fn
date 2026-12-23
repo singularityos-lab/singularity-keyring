@@ -1,0 +1,121 @@
+package main
+
+import sinty
+import sinty.collections as col
+import std.text
+import texts
+
+fn promptInterface() String { "org.freedesktop.Secret.Prompt" }
+
+fn promptXml() String {
+    "<node><interface name='org.freedesktop.Secret.Prompt'>" +
+        "<method name='GetPath'><arg type='s' name='result' direction='out'/></method>" +
+        "<method name='Prompt'><arg type='s' name='window_id' direction='in'/></method>" +
+        "<method name='Dismiss'/>" +
+        "<signal name='Completed'><arg type='b' name='dismissed'/><arg type='v' name='result'/></signal>" +
+        "</interface></node>"
+}
+
+/// A request to unlock that waits for the passphrase.
+struct SecretPrompt {
+    path String
+    mode DialogMode
+    objects texts.List
+    held Option<own sinty.Export>
+}
+
+fn copyList(values texts.List) texts.List {
+    var copied = texts.NewList()
+    var index = 0
+    while index < values.Len() {
+        copied.Append(values.At(index))
+        index += 1
+    }
+    copied
+}
+
+@threadlocal
+var prompts col.Map<SecretPrompt> = col.NewMap<SecretPrompt>()
+
+/// Puts a prompt for the given objects on the bus.
+fn OpenPrompt(id String, path String, mode DialogMode, objects texts.List) Result<void, Problem> {
+    const bus = sinty.SessionBus() else { return .Err(failedProblem("Register prompt: no session bus")) }
+    const name = text.Copy(id)
+    const made = bus.Export(path, promptXml(), promptInterface(),
+        fn(call sinty.Invocation, parameters sinty.Variant) void capture($name) {
+            discard parameters
+            answerPrompt(name, call)
+        }) else problem { return .Err(failedProblem("Register prompt: " + problem)) }
+    var pending Option<own sinty.Export> = .Some(made)
+    prompts.Edit(fn(&table col.Map<SecretPrompt>) void capture(id, path, mode, objects, &pending) {
+        table.Set(id, SecretPrompt {
+            path = text.Copy(path) mode = mode objects = copyList(objects) held = replace pending with .None
+        })
+    })
+    .Ok
+}
+
+fn promptOpen(id String) bool { prompts.With(fn(table col.Map<SecretPrompt>) bool capture(id) { table.Has(id) }) }
+
+/// Tells how a prompt ended and takes it off the bus.
+fn completePrompt(id String, dismissed bool, result sinty.Variant) void {
+    const gone = prompts.Edit(fn(&table col.Map<SecretPrompt>) Option<SecretPrompt> capture(id) { table.Remove(id) })
+    const prompt = gone else { return }
+    const bus = sinty.SessionBus() else { return }
+    bus.Emit(prompt.path, promptInterface(), "Completed",
+        sinty.VariantTuple2(sinty.VariantBool(dismissed), sinty.VariantBoxed(result)))
+}
+
+fn runPrompt(id String) void {
+    var mode DialogMode = .Unlock
+    prompts.With(fn(table col.Map<SecretPrompt>) void capture(id, &mode) {
+        discard table.Visit(id, fn(prompt SecretPrompt) void capture(&mode) { mode = prompt.mode })
+    })
+    const name = text.Copy(id)
+    const creating = creates(mode)
+    AskPassphrase(mode, fn(answer Passphrase) void capture($name, creating) {
+        if !promptOpen(name) return
+        if !answer.Accepted {
+            completePrompt(name, true, sinty.VariantText(""))
+            return
+        }
+        var objects = texts.NewList()
+        prompts.With(fn(table col.Map<SecretPrompt>) void capture(name, &objects) {
+            discard table.Visit(name, fn(prompt SecretPrompt) void capture(&objects) { objects = copyList(prompt.objects) })
+        })
+        if !openMaster(creating, answer.Text) {
+            completePrompt(name, true, pathsVariant(texts.NewList()))
+            return
+        }
+        completePrompt(name, false, pathsVariant(unlockAll(objects)))
+    })
+}
+
+fn openMaster(creating bool, passphrase String) bool {
+    if MasterUnlocked() return true
+    if creating return CreateMaster(passphrase)
+    UnlockMaster(passphrase)
+}
+
+fn answerPrompt(id String, call sinty.Invocation) void {
+    if call.Method == "GetPath" {
+        call.Return(sinty.VariantTuple1(sinty.VariantText(call.Path)))
+        return
+    }
+    if call.Method == "Prompt" {
+        runPrompt(id)
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "Dismiss" {
+        completePrompt(id, true, sinty.VariantText(""))
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "GetAll" {
+        var none = sinty.NewVariantBuilder("a{sv}")
+        call.ReturnPropertiesAll(none.End())
+        return
+    }
+    call.FailUnknownMethod()
+}

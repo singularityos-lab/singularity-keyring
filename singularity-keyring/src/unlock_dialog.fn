@@ -1,0 +1,191 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sit
+import std.text
+
+/// Whether the dialog makes a keyring or opens it.
+enum DialogMode {
+    Create
+    Unlock
+}
+
+fn creates(mode DialogMode) bool {
+    match mode {
+        Create: true
+        Unlock: false
+    }
+}
+
+/// What the user answered.
+struct Passphrase {
+    Accepted bool
+    Text String
+}
+
+struct dialogState {
+    application Option<sit.Application>
+    window Option<sit.Window>
+    waiters col.Vec<sinty.Callback<Passphrase>>
+}
+
+@threadlocal
+var dialogs dialogState = dialogState { application = .None window = .None waiters = col.NewVec<sinty.Callback<Passphrase>>() }
+
+/// Gives the dialogs their application.
+fn UseApplication(application sit.Application) void {
+    dialogs.Edit(fn(&state dialogState) void capture(application) { state.application = .Some(application) })
+}
+
+/// Asks for the passphrase; requests made while the dialog is open share its answer.
+fn AskPassphrase(mode DialogMode, $done fn(Passphrase) void) void {
+    var pending Option<sinty.Callback<Passphrase>> = .Some(sinty.NewCallback<Passphrase>($done))
+    const shown = dialogs.Edit(fn(&state dialogState) Option<sit.Window> capture(&pending) {
+        match replace pending with .None {
+            Some(waiter): state.waiters.Push($waiter)
+            None: {}
+        }
+        state.window
+    })
+    match shown {
+        Some(window): {
+            window.Present()
+            return
+        }
+        None: {}
+    }
+    showDialog(creates(mode))
+}
+
+fn finishDialog(accepted bool, passphrase String) void {
+    var waiters = col.NewVec<sinty.Callback<Passphrase>>()
+    const shown = dialogs.Edit(fn(&state dialogState) Option<sit.Window> capture(&waiters) {
+        const window = state.window
+        if window.IsNone() return .None
+        state.window = .None
+        waiters = replace state.waiters with col.NewVec<sinty.Callback<Passphrase>>()
+        window
+    })
+    const window = shown else { return }
+    window.Destroy()
+    waiters.Each(fn(index i32, waiter sinty.Callback<Passphrase>) void capture(accepted, passphrase) {
+        discard index
+        waiter.Call(Passphrase { Accepted = accepted Text = text.Copy(passphrase) })
+    })
+}
+
+fn centered(value String) sit.Label {
+    const label = sit.NewLabel(value)
+    label.SetWrap(true)
+    label.SetJustify(.Center)
+    label
+}
+
+fn showDialog(creating bool) void {
+    const application = dialogs.With(fn(state dialogState) Option<sit.Application> { state.application })
+    const dialog = sinty.NewApplicationDialog(application,
+        if creating { Tr("Create Keyring") } else { Tr("Unlock Keyring") }, 420, false)
+    const window = dialog.Window
+    dialogs.Edit(fn(&state dialogState) void capture(window) { state.window = .Some(window) })
+    window.SetResizable(false)
+    const content = dialog.Content
+
+    const header = sit.NewBox(.Vertical, 8)
+    header.SetMarginTop(12)
+    header.SetMarginStart(24)
+    header.SetMarginEnd(24)
+    const icon = sit.NewImageFromIconName("dialog-password")
+    icon.SetPixelSize(64)
+    header.Append(icon)
+    const heading = centered(if creating {
+        Tr("Protect your saved passwords")
+    } else {
+        Tr("An app wants to use your saved passwords")
+    })
+    heading.AddCssClass("title-3")
+    header.Append(heading)
+    const body = centered(if creating {
+        Tr("The keyring stores app passwords and keys. This passphrase encrypts and unlocks it.")
+    } else {
+        Tr("Enter the keyring passphrase.")
+    })
+    body.AddCssClass("dim-label")
+    body.SetMaxWidthChars(44)
+    header.Append(body)
+    content.Append(header)
+
+    const group = sinty.NewPreferencesGroup("")
+    group.Root.SetMarginStart(12)
+    group.Root.SetMarginEnd(12)
+    group.Root.SetMarginTop(12)
+    const first = sinty.NewPasswordRow(Tr("Passphrase"), "")
+    group.AddRow(first.Row)
+    const second = sinty.NewPasswordRow(Tr("Confirm Passphrase"), "")
+    if creating { group.AddRow(second.Row) }
+    content.Append(group.Root)
+
+    const problem = sit.NewLabel("")
+    problem.AddCssClass("error")
+    problem.SetMarginStart(24)
+    problem.SetMarginEnd(24)
+    problem.SetMarginTop(8)
+    problem.SetWrap(true)
+    problem.SetVisible(false)
+    content.Append(problem)
+
+    const footer = sit.NewBox(.Horizontal, 12)
+    footer.SetMarginStart(24)
+    footer.SetMarginEnd(24)
+    footer.SetMarginTop(12)
+    footer.SetMarginBottom(24)
+    footer.SetHalign(.End)
+    const cancel = sit.NewButtonWithLabel(Tr("Cancel"))
+    cancel.AddCssClass("flat")
+    dialog.SetCancelButton(cancel)
+    const accept = sit.NewButtonWithLabel(if creating { Tr("Create") } else { Tr("Unlock") })
+    accept.AddCssClass("suggested-action")
+    footer.Append(cancel)
+    footer.Append(accept)
+    content.Append(footer)
+    window.SetDefaultWidget(accept)
+
+    discard cancel.OnClicked(fn() void { finishDialog(false, "") })
+    discard accept.OnClicked(fn() void capture(creating, first, second, problem) {
+        const passphrase = first.Text()
+        if passphrase == "" {
+            refuse(problem, Tr("Passphrase cannot be empty."), first, false)
+            return
+        }
+        if creating && passphrase != second.Text() {
+            refuse(problem, Tr("Passphrases do not match."), second, true)
+            return
+        }
+        if !creating && !UnlockMaster(passphrase) {
+            refuse(problem, Tr("Wrong passphrase. Try again."), first, true)
+            return
+        }
+        finishDialog(true, passphrase)
+    })
+    first.OnEntryActivated(fn() void capture(creating, second, accept) {
+        if creating && second.Text() == "" {
+            discard second.GrabFocus()
+            return
+        }
+        discard accept.Activate()
+    })
+    second.OnEntryActivated(fn() void capture(accept) { discard accept.Activate() })
+    discard window.OnCloseRequest(fn() bool {
+        finishDialog(false, "")
+        false
+    })
+    window.Present()
+    discard first.GrabFocus()
+}
+
+fn refuse(label sit.Label, message String, row sinty.EntryRow, clears bool) void {
+    label.SetLabel(message)
+    label.SetVisible(true)
+    if clears { row.SetText("") }
+    discard row.GrabFocus()
+}

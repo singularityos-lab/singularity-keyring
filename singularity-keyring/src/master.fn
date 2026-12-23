@@ -1,0 +1,163 @@
+package main
+
+import sit.gio as gio
+import std.bytes
+import std.text
+import sinty
+
+fn verifierText() String { "SINGULARITY-KEYRING-OK" }
+
+fn byteOf(data bytes.Bytes, index u64) u64 {
+    const found = data.At(index) else { 0 }
+    found
+}
+
+fn sliceOf(data bytes.Bytes, start u64, end u64) own bytes.Bytes {
+    const part = data.Slice(start, end) else { return noBytes() }
+    part
+}
+
+/// Lays the magic, the version and the given parts one after another.
+fn fileBytes(magic [u64], first bytes.Bytes, second bytes.Bytes) Option<own bytes.Bytes> {
+    const opened = bytes.NewBuilder(byteCount(first) + byteCount(second) + 16) else { return .None }
+    var builder = opened
+    for value in magic { builder.WriteByte(value) else { return .None } }
+    builder.Write(first) else { return .None }
+    builder.Write(second) else { return .None }
+    const whole = builder.Finish() else { return .None }
+    .Some(whole)
+}
+
+/// Replaces a file that only its owner may read.
+fn writePrivate(path String, data bytes.Bytes) Result<void, String> {
+    gio.FileSetContentsFull(path, data, gio.FileSetContentsFlagsConsistent(), 384) else problem { return .Err(text.Copy(problem.Message)) }
+    .Ok
+}
+
+/// Length of the header of a master file, 0 when it is not one. Older writers left the NUL out of the magic.
+fn masterHeader(data bytes.Bytes) u64 {
+    const size = byteCount(data)
+    if size < 5 return 0
+    if byteOf(data, 0) != 83 || byteOf(data, 1) != 75 || byteOf(data, 2) != 49 return 0
+    const header u64 = if byteOf(data, 3) == 0 { 5 } else { 4 }
+    if size < header + 17 || byteOf(data, header - 1) != 1 return 0
+    header
+}
+
+fn verifyKey(data bytes.Bytes, header u64, key SecretKey) bool {
+    const plain = key.Open(sliceOf(data, header + 16, byteCount(data))) else { return false }
+    bytes.ConstantTimeEqual(plain, bytes.FromText(verifierText()))
+}
+
+/// The key that encrypts the collections, kept in memory only while the keyring is open.
+struct MasterKey {
+    path String
+    loginPath String
+    folder String
+    key own SecretKey
+    unlocked bool
+    hasFile bool
+
+    fn Unlocked(self) bool { self.unlocked }
+
+    fn ExistsOnDisk(self) bool { self.hasFile }
+
+    /// Wipes the key from memory.
+    fn Purge(&self) void {
+        self.key.Clear()
+        self.unlocked = false
+    }
+
+    /// Writes a new master file for a passphrase, over the one that exists.
+    fn Create(&self, passphrase String) bool {
+        const salt = RandomBytes(16) else {
+            gio.Warning(logDomain(), "MasterKey.create: Argon2id failed")
+            return false
+        }
+        const derived = DeriveKey(passphrase, salt) else {
+            gio.Warning(logDomain(), "MasterKey.create: Argon2id failed")
+            return false
+        }
+        const verifier = derived.Seal(bytes.FromText(verifierText())) else {
+            gio.Warning(logDomain(), "MasterKey.create: verifier encryption failed")
+            return false
+        }
+        const magic [5]u64 = [83, 75, 49, 0, 1]
+        const data = fileBytes(magic, salt, verifier) else {
+            gio.Warning(logDomain(), "MasterKey.create: verifier encryption failed")
+            return false
+        }
+        writePrivate(self.path, data) else problem {
+            gio.Warning(logDomain(), "MasterKey.create: write failed: " + problem)
+            return false
+        }
+        self.key = derived
+        self.hasFile = true
+        self.unlocked = true
+        self.rememberLogin()
+        true
+    }
+
+    /// Unlocks when the passphrase opens the verifier of the master file.
+    fn TryUnlock(&self, passphrase String) bool {
+        if !self.hasFile return false
+        const data = gio.FileGetContents(self.path) else problem {
+            gio.Warning(logDomain(), "MasterKey.try_unlock: read failed: " + problem.Message)
+            return false
+        }
+        const header = masterHeader(data)
+        if header == 0 return false
+        const derived = DeriveKey(passphrase, sliceOf(data, header, header + 16)) else { return false }
+        if !verifyKey(data, header, derived) return false
+        self.key = derived
+        self.unlocked = true
+        self.rememberLogin()
+        true
+    }
+
+    fn loginBound(self) bool { PathEncrypted(self.folder) }
+
+    /// Makes a keyring that opens with the login when the folder is encrypted with it and no keyring exists.
+    fn CreateLoginBound(&self) bool {
+        if self.hasFile || !self.loginBound() return false
+        const raw = RandomKey(32) else { return false }
+        const secret = raw.Export() else { return false }
+        self.Create(sinty.Base64EncodeBytes(secret))
+    }
+
+    /// Unlocks with the key kept beside the keyring in a folder encrypted with the login.
+    fn TryLoginUnlock(&self) bool {
+        if !self.hasFile || !self.loginBound() return false
+        const candidate = LoadLoginKey(self.loginPath) else { return false }
+        const data = gio.FileGetContents(self.path) else { return false }
+        const header = masterHeader(data)
+        if header == 0 return false
+        if !verifyKey(data, header, candidate) return false
+        self.key = candidate
+        self.unlocked = true
+        true
+    }
+
+    fn rememberLogin(self) void {
+        if !self.unlocked || !self.loginBound() return
+        const magic [4]u64 = [83, 75, 76, 49]
+        const key = self.key.Export() else { return }
+        const data = fileBytes(magic, key, noBytes()) else { return }
+        match writePrivate(self.loginPath, data) {
+            Ok: {}
+            Err(problem): gio.Warning(logDomain(), "MasterKey.remember_login: " + problem)
+        }
+    }
+}
+
+fn NewMasterKey(folder String) MasterKey {
+    const path = gio.BuildFilename(folder, "master.skr")
+    MasterKey {
+        path = text.Copy(path)
+        loginPath = gio.BuildFilename(folder, "login.key")
+        folder = text.Copy(folder)
+        key = NoKey()
+        unlocked = false
+        hasFile = gio.FileTest(path, gio.FileTestExists())
+    }
+}

@@ -1,0 +1,538 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.bytes
+import std.text
+import texts
+
+fn collectionInterface() String { "org.freedesktop.Secret.Collection" }
+
+fn collectionXml() String {
+    "<node><interface name='org.freedesktop.Secret.Collection'>" +
+        "<method name='GetName'><arg type='s' name='result' direction='out'/></method>" +
+        "<method name='GetPath'><arg type='s' name='result' direction='out'/></method>" +
+        "<method name='IsLocked'><arg type='b' name='result' direction='out'/></method>" +
+        "<method name='UnlockCollection'><arg type='b' name='result' direction='out'/></method>" +
+        "<method name='LockCollection'/>" +
+        "<method name='SearchItems'><arg type='a{ss}' name='attributes' direction='in'/>" +
+        "<arg type='ao' name='result' direction='out'/></method>" +
+        "<method name='CreateItem'><arg type='a{sv}' name='properties' direction='in'/>" +
+        "<arg type='(oayays)' name='secret' direction='in'/><arg type='b' name='replace' direction='in'/>" +
+        "<arg type='o' name='item_path' direction='out'/><arg type='o' name='prompt' direction='out'/></method>" +
+        "<method name='Delete'><arg type='o' name='result' direction='out'/></method>" +
+        "<property type='ao' name='Items' access='read'/>" +
+        "<property type='s' name='Label' access='readwrite'/>" +
+        "<property type='b' name='Locked' access='read'/>" +
+        "<property type='t' name='Created' access='read'/>" +
+        "<property type='t' name='Modified' access='read'/>" +
+        "<signal name='ItemCreated'><arg type='o' name='item'/></signal>" +
+        "<signal name='ItemDeleted'><arg type='o' name='item'/></signal>" +
+        "<signal name='ItemChanged'><arg type='o' name='item'/></signal>" +
+        "</interface></node>"
+}
+
+struct heldExport {
+    held own sinty.Export
+}
+
+/// A set of secrets: its items are in memory and on the bus only while it is unlocked.
+struct SecretCollection {
+    path String
+    locked bool
+    data CollectionData
+    items col.Map<heldExport>
+    held Option<own sinty.Export>
+}
+
+@threadlocal
+var collections col.Map<SecretCollection> = col.NewMap<SecretCollection>()
+
+fn succeeded(answer Result<void, Problem>) bool {
+    match answer {
+        Ok: true
+        Err(_): false
+    }
+}
+
+fn hexDigit(value u64) String { texts.Slice("0123456789abcdef", value, value + 1) }
+
+/// The object path of a collection: what is not a letter or a digit is written as _ and its hexadecimal code.
+fn collectionPath(name String) String {
+    var component = ""
+    const data = bytes.FromText(name)
+    const size = byteCount(data)
+    var index u64 = 0
+    while index < size {
+        const value = byteOf(data, index)
+        const plain = (value >= 97 && value <= 122) || (value >= 65 && value <= 90) || (value >= 48 && value <= 57)
+        component = component + if plain { texts.Slice(name, index, index + 1) } else {
+            "_" + hexDigit(value / 16) + hexDigit(value % 16)
+        }
+        index += 1
+    }
+    if component == "" { component = "_" }
+    "/org/freedesktop/secrets/collection/" + component
+}
+
+fn itemPath(collection String, id String) String { collectionPath(collection) + "/" + id }
+
+fn CollectionNames() col.Vec<String> {
+    collections.With(fn(table col.Map<SecretCollection>) col.Vec<String> {
+        var names = col.NewVec<String>()
+        table.Each(fn(name String, state SecretCollection) void capture(&names) {
+            discard state
+            names.Push(text.Copy(name))
+        })
+        names
+    })
+}
+
+fn HasCollection(name String) bool {
+    collections.With(fn(table col.Map<SecretCollection>) bool capture(name) { table.Has(name) })
+}
+
+/// Name of the collection at an object path, empty when there is none.
+fn CollectionAt(path String) String {
+    var found = ""
+    collections.With(fn(table col.Map<SecretCollection>) void capture(path, &found) {
+        table.Each(fn(name String, state SecretCollection) void capture(path, &found) {
+            if text.Equal(state.path, path) { found = text.Copy(name) }
+        })
+    })
+    found
+}
+
+fn visitCollection(name String, visit fn(SecretCollection) void) bool {
+    collections.With(fn(table col.Map<SecretCollection>) bool capture(name, visit) { table.Visit(name, visit) })
+}
+
+fn changeCollection(name String, change fn(&SecretCollection) void) bool {
+    collections.Edit(fn(&table col.Map<SecretCollection>) bool capture(name, change) { table.Edit(name, change) })
+}
+
+fn visitItem(name String, id String, visit fn(ItemData) void) bool {
+    var found = false
+    discard visitCollection(name, fn(state SecretCollection) void capture(id, visit, &found) {
+        const index = state.data.IndexOf(id)
+        if state.locked || index < 0 return
+        found = true
+        state.data.Items.Visit(index, visit)
+    })
+    found
+}
+
+fn changeItem(name String, id String, change fn(&ItemData) void) bool {
+    var found = false
+    discard changeCollection(name, fn(&state SecretCollection) void capture(id, change, &found) {
+        const index = state.data.IndexOf(id)
+        if state.locked || index < 0 return
+        found = true
+        state.data.Items.Edit(index, change)
+    })
+    found
+}
+
+fn CollectionLocked(name String) bool {
+    var locked = true
+    discard visitCollection(name, fn(state SecretCollection) void capture(&locked) { locked = state.locked })
+    locked
+}
+
+/// Adds a locked collection and puts it on the bus.
+fn RegisterCollection(name String) Result<void, String> {
+    const path = collectionPath(name)
+    if HasCollection(name) {
+        return .Err("An object is already exported for the interface " + collectionInterface() + " at " + path)
+    }
+    const bus = sinty.SessionBus() else { return .Err("The connection is closed") }
+    const held = exportCollection(bus, name, path) else problem { return .Err(problem) }
+    var pending Option<own sinty.Export> = .Some(held)
+    collections.Edit(fn(&table col.Map<SecretCollection>) void capture(name, path, &pending) {
+        table.Set(name, SecretCollection {
+            path = text.Copy(path)
+            locked = true
+            data = NewCollectionData(name)
+            items = col.NewMap<heldExport>()
+            held = replace pending with .None
+        })
+    })
+    .Ok
+}
+
+/// Puts a collection on the bus at a path, its own or the one of an alias.
+fn exportCollection(bus sinty.Bus, name String, path String) Result<own sinty.Export, String> {
+    const target = text.Copy(name)
+    bus.Export(path, collectionXml(), collectionInterface(),
+        fn(call sinty.Invocation, parameters sinty.Variant) void capture($target) { answerCollection(target, call, parameters) })
+}
+
+fn exportItem(name String, id String) void {
+    const bus = sinty.SessionBus() else { return }
+    const collection = text.Copy(name)
+    const itemId = text.Copy(id)
+    const made = bus.Export(itemPath(name, id), itemXml(), itemInterface(),
+        fn(call sinty.Invocation, parameters sinty.Variant) void capture($collection, $itemId) {
+            answerItem(collection, itemId, call, parameters)
+        }) else problem {
+        gio.Warning(logDomain(), "Collection '" + name + "': failed to register item '" + id + "': " + problem)
+        return
+    }
+    var pending Option<own sinty.Export> = .Some(made)
+    discard changeCollection(name, fn(&state SecretCollection) void capture(id, &pending) {
+        const held = replace pending with .None else { return }
+        state.items.Set(id, heldExport { held = held })
+    })
+}
+
+/// Reads the items of a collection from the disk, writing an empty collection the first time.
+fn UnlockCollection(name String) bool {
+    if !CollectionLocked(name) return true
+    const loaded = LoadCollection(name) else problem {
+        gio.Warning(logDomain(), "Collection '" + name + "' load failed: " + problem.Message)
+        return false
+    }
+    var fresh = false
+    const data = match loaded {
+        Some(found): found
+        None: {
+            fresh = true
+            NewCollectionData(name)
+        }
+    }
+    if fresh {
+        SaveCollection(name, data) else problem {
+            gio.Warning(logDomain(), "Collection '" + name + "' init failed: " + problem.Message)
+            return false
+        }
+    }
+    var ids = col.NewVec<String>()
+    data.Items.Each(fn(index i32, item ItemData) void capture(&ids) {
+        discard index
+        ids.Push(text.Copy(item.Id))
+    })
+    var pending Option<CollectionData> = .Some(data)
+    discard changeCollection(name, fn(&state SecretCollection) void capture(&pending) {
+        const opened = replace pending with .None else { return }
+        state.data = opened
+        state.locked = false
+    })
+    var index = 0
+    while index < ids.Len() {
+        exportItem(name, col.TextAt(ids, index))
+        index += 1
+    }
+    true
+}
+
+/// Takes the items off the bus and wipes them from memory.
+fn LockCollection(name String) void {
+    discard changeCollection(name, fn(&state SecretCollection) void capture(name) {
+        if state.locked return
+        state.items.Clear()
+        state.data = NewCollectionData(name)
+        state.locked = true
+    })
+}
+
+/// Sends a signal of a collection at its path and at the ones of its aliases.
+fn emitCollection(name String, event String, item String) void {
+    const bus = sinty.SessionBus() else { return }
+    const payload = sinty.VariantTuple1(sinty.VariantObjectPath(item))
+    bus.Emit(collectionPath(name), collectionInterface(), event, payload)
+    const aliases = AliasPathsOf(name)
+    var index = 0
+    while index < aliases.Len() {
+        bus.Emit(aliases.At(index), collectionInterface(), event, payload)
+        index += 1
+    }
+    emitService("CollectionChanged", collectionPath(name))
+}
+
+fn saveCollection(name String) void {
+    discard visitCollection(name, fn(state SecretCollection) void capture(name) {
+        if state.locked return
+        match SaveCollection(name, state.data) {
+            Ok: {}
+            Err(problem): gio.Warning(logDomain(), "Collection '" + text.Copy(name) + "': save failed: " + problem.Message)
+        }
+    })
+}
+
+fn itemNeedsSave(name String, id String) void {
+    if CollectionLocked(name) return
+    discard changeCollection(name, fn(&state SecretCollection) void { state.data.Modified = nowSeconds() })
+    saveCollection(name)
+    emitCollection(name, "ItemChanged", itemPath(name, id))
+}
+
+/// Replaces the secret of an item; when the disk refuses it, the old one stays.
+fn SaveSecret(name String, id String, $value own bytes.Bytes, contentType String) Result<void, Problem> {
+    var answer Option<Result<void, Problem>> = .None
+    var pending Option<own bytes.Bytes> = .Some(value)
+    discard changeCollection(name, fn(&state SecretCollection) void capture(name, id, contentType, &pending, &answer) {
+        const index = state.data.IndexOf(id)
+        if state.locked || index < 0 return
+        const now = nowSeconds()
+        var previousType = text.Copy(contentType)
+        var previousModified = now
+        state.data.Items.Edit(index, fn(&item ItemData) void capture(now, &pending, &previousType, &previousModified) {
+            match replace pending with .None {
+                Some(fresh): { pending = .Some(swapSecret(&item, $fresh)) }
+                None: {}
+            }
+            const kind = text.Copy(item.ContentType)
+            item.ContentType = text.Copy(previousType)
+            previousType = kind
+            previousModified = item.Modified
+            item.Modified = now
+        })
+        const collectionModified = state.data.Modified
+        state.data.Modified = now
+        const saved = SaveCollection(name, state.data)
+        const kept = succeeded(saved)
+        answer = .Some(saved)
+        if kept return
+        state.data.Modified = collectionModified
+        state.data.Items.Edit(index, fn(&item ItemData) void capture(&pending, previousType, previousModified) {
+            match replace pending with .None {
+                Some(fresh): { pending = .Some(swapSecret(&item, $fresh)) }
+                None: {}
+            }
+            item.ContentType = text.Copy(previousType)
+            item.Modified = previousModified
+        })
+    })
+    const done = answer else { return .Err(missingItem()) }
+    if succeeded(done) { emitCollection(name, "ItemChanged", itemPath(name, id)) }
+    done
+}
+
+fn swapSecret(&item ItemData, $next own bytes.Bytes) own bytes.Bytes { replace item.Secret with next }
+
+/// Deletes an item; when the disk refuses it, the item stays where it was.
+fn RemoveItem(name String, id String) Result<void, Problem> {
+    var answer Option<Result<void, Problem>> = .None
+    var gone Option<heldExport> = .None
+    discard changeCollection(name, fn(&state SecretCollection) void capture(name, id, &answer, &gone) {
+        const position = state.data.IndexOf(id)
+        if state.locked || position < 0 return
+        const modified = state.data.Modified
+        const removed = state.data.Items.RemoveAt(position)
+        state.data.Modified = nowSeconds()
+        const saved = SaveCollection(name, state.data)
+        const kept = succeeded(saved)
+        answer = .Some(saved)
+        if kept {
+            gone = state.items.Remove(id)
+            return
+        }
+        state.data.Items.Insert(position, $removed)
+        state.data.Modified = modified
+    })
+    gone = .None
+    const done = answer else { return .Err(missingItem()) }
+    if succeeded(done) { emitCollection(name, "ItemDeleted", itemPath(name, id)) }
+    done
+}
+
+/// Paths of the items of an unlocked collection.
+fn CollectionItems(name String) texts.List {
+    var paths = texts.NewList()
+    discard visitCollection(name, fn(state SecretCollection) void capture(name, &paths) {
+        if state.locked return
+        state.data.Items.Each(fn(index i32, item ItemData) void capture(name, &paths) {
+            discard index
+            paths.Append(itemPath(name, item.Id))
+        })
+    })
+    paths
+}
+
+/// Paths of the items that have every wanted attribute; none while the collection is locked.
+fn SearchCollection(name String, wanted col.Map<String>) texts.List {
+    var paths = texts.NewList()
+    discard visitCollection(name, fn(state SecretCollection) void capture(name, wanted, &paths) {
+        if state.locked return
+        state.data.Items.Each(fn(index i32, item ItemData) void capture(name, wanted, &paths) {
+            discard index
+            if attributesMatch(item.Attributes, wanted) { paths.Append(itemPath(name, item.Id)) }
+        })
+    })
+    paths
+}
+
+fn pathsVariant(paths texts.List) sinty.Variant {
+    var all = sinty.NewVariantBuilder("ao")
+    var index = 0
+    while index < paths.Len() {
+        all.Add(sinty.VariantObjectPath(paths.At(index)))
+        index += 1
+    }
+    all.End()
+}
+
+/// Adds an item and gives its path; with replacing, the first item with the same attributes takes the secret instead.
+fn CreateItem(name String, properties sinty.Variant, secret sinty.Variant, replacing bool) Result<String, Problem> {
+    if CollectionLocked(name) {
+        return .Err(Problem { Name = "org.freedesktop.Secret.Error.IsLocked" Message = "collection is locked" })
+    }
+    var attributes = col.NewMap<String>()
+    match properties.Lookup("org.freedesktop.Secret.Item.Attributes") {
+        Some(value): { attributes = attributesOf(value) }
+        None: {}
+    }
+    const plain = UnwrapFrom(secret.At(0).Text(), sinty.VariantBytes(secret.At(1)), sinty.VariantBytes(secret.At(2))) else problem {
+        return .Err(problem)
+    }
+    const contentType = secret.At(3).Text()
+    if replacing {
+        const known = firstMatch(name, attributes)
+        if known != "" {
+            SaveSecret(name, known, $plain, contentType) else problem { return .Err($problem) }
+            return .Ok(itemPath(name, known))
+        }
+    }
+    const id = texts.Replace(gio.UuidStringRandom(), "-", "")
+    var item = NewItemData(id)
+    item.Label = properties.LookupText("org.freedesktop.Secret.Item.Label", "")
+    item.Kind = properties.LookupText("org.freedesktop.Secret.Item.Type", "org.freedesktop.Secret.Generic")
+    item.Attributes = attributes
+    item.Secret = plain
+    item.ContentType = contentType
+    var answer Option<Result<void, Problem>> = .None
+    var pending Option<ItemData> = .Some(item)
+    discard changeCollection(name, fn(&state SecretCollection) void capture(name, &pending, &answer) {
+        const added = replace pending with .None else { return }
+        const modified = state.data.Modified
+        state.data.Items.Push($added)
+        state.data.Modified = nowSeconds()
+        const saved = SaveCollection(name, state.data)
+        const kept = succeeded(saved)
+        answer = .Some(saved)
+        if kept return
+        discard state.data.Items.Pop()
+        state.data.Modified = modified
+    })
+    const done = answer else { return .Err(missingItem()) }
+    done else problem { return .Err($problem) }
+    exportItem(name, id)
+    const path = itemPath(name, id)
+    emitCollection(name, "ItemCreated", path)
+    .Ok(path)
+}
+
+fn firstMatch(name String, wanted col.Map<String>) String {
+    var known = ""
+    discard visitCollection(name, fn(state SecretCollection) void capture(wanted, &known) {
+        state.data.Items.Each(fn(index i32, item ItemData) void capture(wanted, &known) {
+            discard index
+            if known == "" && attributesMatch(item.Attributes, wanted) { known = text.Copy(item.Id) }
+        })
+    })
+    known
+}
+
+/// Deletes a collection with its file and its aliases.
+fn DeleteCollection(name String) Result<void, Problem> {
+    DeleteCollectionFile(name) else problem { return .Err(problem) }
+    LockCollection(name)
+    const path = collectionPath(name)
+    const gone = collections.Edit(fn(&table col.Map<SecretCollection>) Option<SecretCollection> capture(name) { table.Remove(name) })
+    discard gone
+    DropAliasesOf(path)
+    emitService("CollectionDeleted", path)
+    .Ok
+}
+
+fn collectionProperty(name String, property String) Option<sinty.Variant> {
+    if property == "Items" return .Some(pathsVariant(CollectionItems(name)))
+    var answer Option<sinty.Variant> = .None
+    discard visitCollection(name, fn(state SecretCollection) void capture(name, property, &answer) {
+        if text.Equal(property, "Label") { answer = .Some(sinty.VariantText(if state.locked { text.Copy(name) } else { text.Copy(state.data.Label) })) }
+        if text.Equal(property, "Locked") { answer = .Some(sinty.VariantBool(state.locked)) }
+        if text.Equal(property, "Created") { answer = .Some(sinty.VariantUint64(if state.locked { 0 } else { state.data.Created })) }
+        if text.Equal(property, "Modified") { answer = .Some(sinty.VariantUint64(if state.locked { 0 } else { state.data.Modified })) }
+    })
+    answer
+}
+
+fn setCollectionLabel(name String, label String) void {
+    if CollectionLocked(name) return
+    discard changeCollection(name, fn(&state SecretCollection) void capture(label) {
+        state.data.Label = text.Copy(label)
+        state.data.Modified = nowSeconds()
+    })
+    saveCollection(name)
+}
+
+fn answerCollection(name String, call sinty.Invocation, parameters sinty.Variant) void {
+    if call.Method == "GetName" {
+        call.Return(sinty.VariantTuple1(sinty.VariantText(name)))
+        return
+    }
+    if call.Method == "GetPath" {
+        call.Return(sinty.VariantTuple1(sinty.VariantText(collectionPath(name))))
+        return
+    }
+    if call.Method == "IsLocked" {
+        call.Return(sinty.VariantTuple1(sinty.VariantBool(CollectionLocked(name))))
+        return
+    }
+    if call.Method == "UnlockCollection" {
+        call.Return(sinty.VariantTuple1(sinty.VariantBool(UnlockCollection(name))))
+        return
+    }
+    if call.Method == "LockCollection" {
+        LockCollection(name)
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "SearchItems" {
+        call.Return(sinty.VariantTuple1(pathsVariant(SearchCollection(name, attributesOf(parameters.At(0))))))
+        return
+    }
+    if call.Method == "CreateItem" {
+        const path = CreateItem(name, parameters.At(0), parameters.At(1), parameters.At(2).Bool()) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        call.Return(sinty.VariantTuple2(sinty.VariantObjectPath(path), sinty.VariantObjectPath("/")))
+        return
+    }
+    if call.Method == "Delete" {
+        DeleteCollection(name) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        call.Return(sinty.VariantTuple1(sinty.VariantObjectPath("/")))
+        return
+    }
+    if call.Method == "Get" {
+        const property = parameters.At(1).Text()
+        const value = collectionProperty(name, property) else {
+            call.FailNoSuchProperty(property)
+            return
+        }
+        call.Return(sinty.VariantTuple1(sinty.VariantBoxed(value)))
+        return
+    }
+    if call.Method == "Set" {
+        setCollectionLabel(name, parameters.At(2).Unboxed().Text())
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "GetAll" {
+        var all = sinty.NewVariantBuilder("a{sv}")
+        for property in ["Items", "Label", "Locked", "Created", "Modified"] {
+            match collectionProperty(name, property) {
+                Some(value): all.AddEntry(property, value)
+                None: {}
+            }
+        }
+        call.ReturnPropertiesAll(all.End())
+        return
+    }
+    call.FailUnknownMethod()
+}

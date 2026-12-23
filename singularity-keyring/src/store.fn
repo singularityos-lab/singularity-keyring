@@ -1,0 +1,289 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.json
+import sit.gio as gio
+import std.bytes
+import std.json as tree
+import std.text
+import texts
+
+/// One secret with what describes it.
+struct ItemData {
+    Id String
+    Label String
+    Kind String
+    Attributes col.Map<String>
+    Secret own bytes.Bytes
+    ContentType String
+    Created u64
+    Modified u64
+}
+
+/// What a collection file holds.
+struct CollectionData {
+    Label String
+    Created u64
+    Modified u64
+    Items col.Vec<ItemData>
+
+    fn IndexOf(self, id String) i32 {
+        var found = -1
+        self.Items.Each(fn(index i32, item ItemData) void capture(id, &found) {
+            if found < 0 && text.Equal(item.Id, id) { found = index }
+        })
+        found
+    }
+}
+
+fn nowSeconds() u64 {
+    const seconds = u64.From(gio.GetRealTime() / 1000000) else { 0 }
+    seconds
+}
+
+fn NewItemData(id String) ItemData {
+    const now = nowSeconds()
+    ItemData {
+        Id = text.Copy(id)
+        Label = ""
+        Kind = "org.freedesktop.Secret.Generic"
+        Attributes = col.NewMap<String>()
+        Secret = noBytes()
+        ContentType = "text/plain; charset=utf8"
+        Created = now
+        Modified = now
+    }
+}
+
+fn NewCollectionData(label String) CollectionData {
+    const now = nowSeconds()
+    CollectionData { Label = text.Copy(label) Created = now Modified = now Items = col.NewVec<ItemData>() }
+}
+
+struct storeState {
+    folder String
+    master MasterKey
+}
+
+@threadlocal
+var store storeState = storeState {
+    folder = ""
+    master = MasterKey { path = "" loginPath = "" folder = "" key = NoKey() unlocked = false hasFile = false }
+}
+
+/// Opens the folder that holds the keyrings, made for the owner only when missing.
+fn OpenStore(folder String) void {
+    discard gio.MkdirWithParents(folder, 448)
+    var pending Option<MasterKey> = .Some(NewMasterKey(folder))
+    store.Edit(fn(&state storeState) void capture(folder, &pending) {
+        const opened = replace pending with .None else { return }
+        state.folder = text.Copy(folder)
+        state.master = opened
+    })
+}
+
+/// Folder of the keyrings of the user.
+fn KeyringFolder() String { gio.BuildFilename3(gio.XdgUserDataDir(), "singularity", "keyrings") }
+
+fn MasterUnlocked() bool { store.With(fn(state storeState) bool { state.master.Unlocked() }) }
+
+fn MasterExists() bool { store.With(fn(state storeState) bool { state.master.ExistsOnDisk() }) }
+
+fn PurgeMaster() void { store.Edit(fn(&state storeState) void { state.master.Purge() }) }
+
+fn CreateMaster(passphrase String) bool {
+    store.Edit(fn(&state storeState) bool capture(passphrase) { state.master.Create(passphrase) })
+}
+
+fn UnlockMaster(passphrase String) bool {
+    store.Edit(fn(&state storeState) bool capture(passphrase) { state.master.TryUnlock(passphrase) })
+}
+
+/// Opens the keyring with the login when the folder allows it.
+fn UnlockWithLogin() bool {
+    store.Edit(fn(&state storeState) bool { state.master.CreateLoginBound() || state.master.TryLoginUnlock() })
+}
+
+fn collectionFile(name String) String {
+    const folder = store.With(fn(state storeState) String { text.Copy(state.folder) })
+    gio.BuildFilename(folder, name + ".skr")
+}
+
+fn StoredCollections() texts.List {
+    const folder = store.With(fn(state storeState) String { text.Copy(state.folder) })
+    var found = texts.NewList()
+    const names = sinty.FolderNames(folder)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if text.EndsWith(name, ".skr") && name != "master.skr" {
+            found.Append(texts.Slice(name, 0, text.ByteLen(name) - 4))
+        }
+    }
+    found
+}
+
+fn CollectionExists(name String) bool { gio.FileTest(collectionFile(name), gio.FileTestExists()) }
+
+/// Reads a collection; None when it has no file, an error when the keyring is locked or the file was changed.
+fn LoadCollection(name String) Result<Option<CollectionData>, Problem> {
+    if !MasterUnlocked() return .Err(permissionProblem("keyring is locked"))
+    const path = collectionFile(name)
+    if !gio.FileTest(path, gio.FileTestExists()) return .Ok(.None)
+    const raw = gio.FileGetContents(path) else problem { return .Err(ioProblem(0, problem.Message)) }
+    const size = byteCount(raw)
+    if size < 4 || byteOf(raw, 0) != 83 || byteOf(raw, 1) != 75 || byteOf(raw, 2) != 67 {
+        return .Err(invalidDataProblem("Invalid keyring header"))
+    }
+    const header u64 = if byteOf(raw, 3) == 0 { 5 } else { 4 }
+    if size < header || byteOf(raw, header - 1) != 1 return .Err(invalidDataProblem("Unsupported keyring version"))
+    const blob = sliceOf(raw, header, size)
+    const opened = store.With(fn(state storeState) Option<own bytes.Bytes> capture(blob) {
+        state.master.key.Open(blob)
+    })
+    const plain = opened else { return .Err(invalidDataProblem("Keyring authentication failed")) }
+    const source = plain.Text() else { return .Err(invalidDataProblem("Invalid keyring contents")) }
+    const data = parseCollection(source) else { return .Err(invalidDataProblem("Invalid keyring contents")) }
+    .Ok(.Some(data))
+}
+
+/// Encrypts a collection and replaces its file.
+fn SaveCollection(name String, data CollectionData) Result<void, Problem> {
+    if !MasterUnlocked() return .Err(permissionProblem("keyring is locked"))
+    const plain = bytes.FromText(collectionJson(data))
+    const sealed = store.With(fn(state storeState) Option<own bytes.Bytes> capture(plain) {
+        state.master.key.Seal(plain)
+    })
+    const blob = sealed else { return .Err(ioProblem(0, "Store.save: encryption failed")) }
+    const magic [5]u64 = [83, 75, 67, 0, 1]
+    const whole = fileBytes(magic, blob, noBytes()) else {
+        return .Err(ioProblem(0, "Store.save: encryption failed"))
+    }
+    writePrivate(collectionFile(name), whole) else problem { return .Err(ioProblem(0, problem)) }
+    .Ok
+}
+
+fn DeleteCollectionFile(name String) Result<void, Problem> {
+    const path = collectionFile(name)
+    if !gio.FileTest(path, gio.FileTestExists()) {
+        return .Err(ioProblem(1, "Error removing file " + path + ": No such file or directory"))
+    }
+    if gio.Remove(path) != 0 return .Err(ioProblem(14, "Error removing file " + path + ": Permission denied"))
+    .Ok
+}
+
+fn signedOf(value u64) i64 {
+    const signed = i64.From(value) else { 0 }
+    signed
+}
+
+fn unsignedOf(value i64) u64 {
+    const plain = u64.From(value) else { 0 }
+    plain
+}
+
+fn collectionJson(data CollectionData) String {
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("label")
+    writer.AddStringValue(data.Label)
+    writer.SetMemberName("created")
+    writer.AddIntValue(signedOf(data.Created))
+    writer.SetMemberName("modified")
+    writer.AddIntValue(signedOf(data.Modified))
+    writer.SetMemberName("items")
+    writer.BeginArray()
+    data.Items.Each(fn(index i32, item ItemData) void capture(&writer) {
+        discard index
+        writeItem(&writer, item)
+    })
+    writer.EndArray()
+    writer.EndObject()
+    writer.Text()
+}
+
+fn writeItem(&writer json.Writer, item ItemData) void {
+    writer.BeginObject()
+    writer.SetMemberName("id")
+    writer.AddStringValue(item.Id)
+    writer.SetMemberName("label")
+    writer.AddStringValue(item.Label)
+    writer.SetMemberName("type")
+    writer.AddStringValue(item.Kind)
+    writer.SetMemberName("content_type")
+    writer.AddStringValue(item.ContentType)
+    writer.SetMemberName("created")
+    writer.AddIntValue(signedOf(item.Created))
+    writer.SetMemberName("modified")
+    writer.AddIntValue(signedOf(item.Modified))
+    writer.SetMemberName("secret_b64")
+    writer.AddStringValue(sinty.Base64EncodeBytes(item.Secret))
+    writer.SetMemberName("attributes")
+    writer.BeginObject()
+    item.Attributes.Each(fn(key String, value String) void capture(&writer) {
+        writer.SetMemberName(key)
+        writer.AddStringValue(value)
+    })
+    writer.EndObject()
+    writer.EndObject()
+}
+
+fn parseCollection(source String) Option<CollectionData> {
+    const parsed = tree.Parse(source) else problem {
+        gio.Warning(logDomain(), "Store: JSON parse failed: " + json.ErrorText(source, problem))
+        return .None
+    }
+    match parsed {
+        Object(found): {
+            var root = found
+            var data = NewCollectionData("")
+            data.Label = json.TakeText(&root, "label", "")
+            data.Created = unsignedOf(json.TakeInt(&root, "created", signedOf(data.Created)))
+            data.Modified = unsignedOf(json.TakeInt(&root, "modified", signedOf(data.Modified)))
+            match json.TakeArray(&root, "items") {
+                Some(list): {
+                    var items = list
+                    while true {
+                        const next = items.PopFront() else { break }
+                        match next {
+                            Object(fields): data.Items.Push(parseItem($fields))
+                            _: {}
+                        }
+                    }
+                }
+                None: {}
+            }
+            .Some(data)
+        }
+        _: .None
+    }
+}
+
+fn parseItem($fields own tree.Object) ItemData {
+    var source = fields
+    var item = NewItemData("")
+    item.Id = json.TakeText(&source, "id", "")
+    item.Label = json.TakeText(&source, "label", "")
+    item.Kind = json.TakeText(&source, "type", item.Kind)
+    item.ContentType = json.TakeText(&source, "content_type", item.ContentType)
+    item.Created = unsignedOf(json.TakeInt(&source, "created", signedOf(item.Created)))
+    item.Modified = unsignedOf(json.TakeInt(&source, "modified", signedOf(item.Modified)))
+    item.Secret = sinty.Base64DecodeBytes(json.TakeText(&source, "secret_b64", ""))
+    match json.TakeObject(&source, "attributes") {
+        Some(found): {
+            var attributes = found
+            while true {
+                const entry = attributes.PopFront() else { break }
+                const tree.ObjectEntry { Key as key Value as value } = entry
+                match json.TextOf(value) {
+                    Some(content): item.Attributes.Set(key, $content)
+                    None: {}
+                }
+            }
+        }
+        None: {}
+    }
+    item
+}

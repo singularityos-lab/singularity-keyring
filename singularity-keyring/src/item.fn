@@ -1,0 +1,170 @@
+package main
+
+import sinty
+import sinty.collections as col
+import std.text
+
+fn itemInterface() String { "org.freedesktop.Secret.Item" }
+
+fn itemXml() String {
+    "<node><interface name='org.freedesktop.Secret.Item'>" +
+        "<method name='GetId'><arg type='s' name='result' direction='out'/></method>" +
+        "<method name='GetPath'><arg type='s' name='result' direction='out'/></method>" +
+        "<method name='Delete'><arg type='o' name='result' direction='out'/></method>" +
+        "<method name='GetSecret'><arg type='o' name='session_path' direction='in'/>" +
+        "<arg type='(oayays)' name='result' direction='out'/></method>" +
+        "<method name='SetSecret'><arg type='(oayays)' name='secret' direction='in'/></method>" +
+        "<property type='b' name='Locked' access='read'/>" +
+        "<property type='a{ss}' name='Attributes' access='readwrite'/>" +
+        "<property type='s' name='Label' access='readwrite'/>" +
+        "<property type='s' name='Type' access='readwrite'/>" +
+        "<property type='t' name='Created' access='read'/>" +
+        "<property type='t' name='Modified' access='read'/>" +
+        "</interface></node>"
+}
+
+fn attributesVariant(attributes col.Map<String>) sinty.Variant {
+    var all = sinty.NewVariantBuilder("a{ss}")
+    attributes.Each(fn(key String, value String) void capture(&all) {
+        var entry = sinty.NewVariantBuilder("{ss}")
+        entry.Add(sinty.VariantText(key))
+        entry.Add(sinty.VariantText(value))
+        all.Add(entry.End())
+    })
+    all.End()
+}
+
+fn attributesOf(value sinty.Variant) col.Map<String> {
+    var found = col.NewMap<String>()
+    var index = 0
+    while index < value.Len() {
+        const entry = value.At(index)
+        found.Set(entry.At(0).Text(), entry.At(1).Text())
+        index += 1
+    }
+    found
+}
+
+/// Tells whether an item has every wanted attribute with the same value.
+fn attributesMatch(attributes col.Map<String>, wanted col.Map<String>) bool {
+    var same = true
+    wanted.Each(fn(key String, value String) void capture(attributes, &same) {
+        var equal = false
+        discard attributes.Visit(key, fn(kept String) void capture(value, &equal) { equal = text.Equal(kept, value) })
+        if !equal { same = false }
+    })
+    same
+}
+
+fn itemProperty(item ItemData, name String) Option<sinty.Variant> {
+    if name == "Locked" return .Some(sinty.VariantBool(false))
+    if text.Equal(name, "Attributes") return .Some(attributesVariant(item.Attributes))
+    if text.Equal(name, "Label") return .Some(sinty.VariantText(item.Label))
+    if text.Equal(name, "Type") return .Some(sinty.VariantText(item.Kind))
+    if name == "Created" return .Some(sinty.VariantUint64(item.Created))
+    if name == "Modified" return .Some(sinty.VariantUint64(item.Modified))
+    .None
+}
+
+fn itemProperties(item ItemData) sinty.Variant {
+    var all = sinty.NewVariantBuilder("a{sv}")
+    for name in ["Locked", "Attributes", "Label", "Type", "Created", "Modified"] {
+        match itemProperty(item, name) {
+            Some(value): all.AddEntry(name, value)
+            None: {}
+        }
+    }
+    all.End()
+}
+
+fn missingItem() Problem { failedProblem("collection is locked or item is missing") }
+
+/// The secret of an item, sealed for a session, as (oayays).
+fn SecretVariant(collection String, id String, session String) Result<sinty.Variant, Problem> {
+    var answer Option<Result<sinty.Variant, Problem>> = .None
+    discard visitItem(collection, id, fn(item ItemData) void capture(session, &answer) {
+        const sealed = WrapFor(session, item.Secret) else problem {
+            answer = .Some(.Err($problem))
+            return
+        }
+        var secret = sinty.NewVariantBuilder("(oayays)")
+        secret.Add(sinty.VariantObjectPath(session))
+        secret.Add(sinty.VariantByteString(sealed.Parameters))
+        secret.Add(sinty.VariantByteString(sealed.Value))
+        secret.Add(sinty.VariantText(item.ContentType))
+        answer = .Some(.Ok(secret.End()))
+    })
+    const done = answer else { return .Err(missingItem()) }
+    done
+}
+
+fn setItemProperty(collection String, id String, name String, value sinty.Variant) void {
+    discard changeItem(collection, id, fn(&item ItemData) void capture(name, value) {
+        if text.Equal(name, "Attributes") { item.Attributes = attributesOf(value) }
+        if text.Equal(name, "Label") { item.Label = value.Text() }
+        if text.Equal(name, "Type") { item.Kind = value.Text() }
+        item.Modified = nowSeconds()
+    })
+    itemNeedsSave(collection, id)
+}
+
+fn answerItem(collection String, id String, call sinty.Invocation, parameters sinty.Variant) void {
+    if call.Method == "GetId" {
+        call.Return(sinty.VariantTuple1(sinty.VariantText(id)))
+        return
+    }
+    if call.Method == "GetPath" {
+        call.Return(sinty.VariantTuple1(sinty.VariantText(itemPath(collection, id))))
+        return
+    }
+    if call.Method == "Delete" {
+        RemoveItem(collection, id) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        call.Return(sinty.VariantTuple1(sinty.VariantObjectPath("/")))
+        return
+    }
+    if call.Method == "GetSecret" {
+        const secret = SecretVariant(collection, id, parameters.At(0).Text()) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        call.Return(sinty.VariantTuple1(secret))
+        return
+    }
+    if call.Method == "SetSecret" {
+        const secret = parameters.At(0)
+        const plain = UnwrapFrom(secret.At(0).Text(), sinty.VariantBytes(secret.At(1)), sinty.VariantBytes(secret.At(2))) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        SaveSecret(collection, id, $plain, secret.At(3).Text()) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "Set" {
+        setItemProperty(collection, id, parameters.At(1).Text(), parameters.At(2).Unboxed())
+        call.ReturnEmpty()
+        return
+    }
+    var answer Option<sinty.Variant> = .None
+    const single = call.Method == "Get"
+    const name = if single { parameters.At(1).Text() } else { "" }
+    discard visitItem(collection, id, fn(item ItemData) void capture(single, name, &answer) {
+        answer = if single { itemProperty(item, name) } else { .Some(itemProperties(item)) }
+    })
+    match answer {
+        Some(value): {
+            if single {
+                call.Return(sinty.VariantTuple1(sinty.VariantBoxed(value)))
+                return
+            }
+            call.ReturnPropertiesAll(value)
+        }
+        None: call.FailNoSuchProperty(name)
+    }
+}

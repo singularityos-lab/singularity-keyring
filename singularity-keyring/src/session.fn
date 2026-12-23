@@ -1,0 +1,181 @@
+package main
+
+import sinty
+import sinty.collections as col
+import std.bytes
+import std.text
+import texts
+
+fn sessionInterface() String { "org.freedesktop.Secret.Session" }
+
+fn sessionXml() String {
+    "<node><interface name='org.freedesktop.Secret.Session'>" +
+        "<method name='GetPath'><arg type='s' name='result' direction='out'/></method>" +
+        "<method name='Close'/>" +
+        "<method name='Wrap'><arg type='ay' name='plain' direction='in'/><arg type='s' name='content_type' direction='in'/>" +
+        "<arg type='ay' name='out_params' direction='out'/><arg type='ay' name='out_value' direction='out'/>" +
+        "<arg type='s' name='out_content_type' direction='out'/></method>" +
+        "<method name='Unwrap'><arg type='ay' name='params_' direction='in'/><arg type='ay' name='value' direction='in'/>" +
+        "<arg type='ay' name='result' direction='out'/></method>" +
+        "<property type='i' name='Algorithm' access='read'/>" +
+        "</interface></node>"
+}
+
+/// A secret as it travels: plain, or encrypted with its parameters.
+struct SealedSecret {
+    Parameters own bytes.Bytes
+    Value own bytes.Bytes
+}
+
+/// The transport of the secrets of one client.
+struct SecretSession {
+    Path String
+    encrypted bool
+    key own SecretKey
+    held Option<own sinty.Export>
+
+    fn Wrap(self, plain bytes.Bytes) Result<SealedSecret, Problem> {
+        if !self.encrypted return .Ok(SealedSecret { Parameters = noBytes() Value = copyBytes(plain) })
+        const iv = RandomBytes(16) else { return .Err(ioProblem(0, "Session.wrap: AES encrypt failed")) }
+        const value = self.key.EncryptAes(iv, plain) else {
+            return .Err(ioProblem(0, "Session.wrap: AES encrypt failed"))
+        }
+        .Ok(SealedSecret { Parameters = iv Value = value })
+    }
+
+    fn Unwrap(self, parameters bytes.Bytes, value bytes.Bytes) Result<own bytes.Bytes, Problem> {
+        if !self.encrypted return .Ok(copyBytes(value))
+        if byteCount(parameters) != 16 return .Err(invalidDataProblem("Session.unwrap: bad IV length"))
+        const plain = self.key.DecryptAes(parameters, value) else {
+            return .Err(ioProblem(0, "Session.unwrap: AES decrypt failed"))
+        }
+        .Ok(plain)
+    }
+}
+
+/// A session without encryption.
+fn NewPlainSession(path String) SecretSession {
+    SecretSession { Path = text.Copy(path) encrypted = false key = NoKey() held = .None }
+}
+
+/// A session of algorithm dh-ietf, with the 16 byte key both sides derived.
+fn NewEncryptedSession(path String, $key own SecretKey) SecretSession {
+    SecretSession { Path = text.Copy(path) encrypted = true key = key held = .None }
+}
+
+@threadlocal
+var sessions col.Map<SecretSession> = col.NewMap<SecretSession>()
+
+fn sessionIdOf(path String) String {
+    var start u64 = 0
+    var index u64 = 0
+    while index < text.ByteLen(path) {
+        if texts.ByteAt(path, index) == 47 { start = index + 1 }
+        index += 1
+    }
+    texts.Slice(path, start, text.ByteLen(path))
+}
+
+fn unknownSession() Problem {
+    Problem { Name = "org.freedesktop.DBus.Error.NoReply" Message = "Unknown session" }
+}
+
+/// Encrypts a secret for the session at a path.
+fn WrapFor(path String, plain bytes.Bytes) Result<SealedSecret, Problem> {
+    var answer Option<Result<SealedSecret, Problem>> = .None
+    const key = sessionIdOf(path)
+    sessions.With(fn(table col.Map<SecretSession>) void capture(key, plain, &answer) {
+        discard table.Visit(key, fn(session SecretSession) void capture(plain, &answer) { answer = .Some(session.Wrap(plain)) })
+    })
+    const done = answer else { return .Err(unknownSession()) }
+    done
+}
+
+/// Decrypts a secret that came on the session at a path.
+fn UnwrapFrom(path String, parameters bytes.Bytes, value bytes.Bytes) Result<own bytes.Bytes, Problem> {
+    var answer Option<Result<own bytes.Bytes, Problem>> = .None
+    const key = sessionIdOf(path)
+    sessions.With(fn(table col.Map<SecretSession>) void capture(key, parameters, value, &answer) {
+        discard table.Visit(key, fn(session SecretSession) void capture(parameters, value, &answer) {
+            answer = .Some(session.Unwrap(parameters, value))
+        })
+    })
+    const done = answer else { return .Err(unknownSession()) }
+    done
+}
+
+/// Keeps a session and puts it on the bus.
+fn OpenSessionObject(id String, $session SecretSession) Result<void, Problem> {
+    const path = text.Copy(session.Path)
+    var pending Option<SecretSession> = .Some(session)
+    sessions.Edit(fn(&table col.Map<SecretSession>) void capture(id, &pending) {
+        const opened = replace pending with .None else { return }
+        table.Set(id, $opened)
+    })
+    const bus = sinty.SessionBus() else { return .Err(failedProblem("Register session: no session bus")) }
+    const name = text.Copy(id)
+    const made = bus.Export(path, sessionXml(), sessionInterface(),
+        fn(call sinty.Invocation, parameters sinty.Variant) void capture($name) { answerSession(name, call, parameters) }) else problem {
+        return .Err(failedProblem("Register session: " + problem))
+    }
+    var held Option<own sinty.Export> = .Some(made)
+    sessions.Edit(fn(&table col.Map<SecretSession>) void capture(id, &held) {
+        discard table.Edit(id, fn(&state SecretSession) void capture(&held) { state.held = replace held with .None })
+    })
+    .Ok
+}
+
+/// Forgets a session and wipes its key.
+fn CloseSession(id String) void {
+    sessions.Edit(fn(&table col.Map<SecretSession>) void capture(id) { discard table.Remove(id) })
+}
+
+fn sessionEncrypted(id String) bool {
+    var encrypted = false
+    sessions.With(fn(table col.Map<SecretSession>) void capture(id, &encrypted) {
+        discard table.Visit(id, fn(session SecretSession) void capture(&encrypted) { encrypted = session.encrypted })
+    })
+    encrypted
+}
+
+fn answerSession(id String, call sinty.Invocation, parameters sinty.Variant) void {
+    const path = "/org/freedesktop/secrets/session/" + id
+    if call.Method == "GetPath" {
+        call.Return(sinty.VariantTuple1(sinty.VariantText(path)))
+        return
+    }
+    if call.Method == "Close" {
+        CloseSession(id)
+        call.ReturnEmpty()
+        return
+    }
+    if call.Method == "Wrap" {
+        const sealed = WrapFor(path, sinty.VariantBytes(parameters.At(0))) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        call.Return(sinty.VariantTuple3(sinty.VariantByteString(sealed.Parameters),
+            sinty.VariantByteString(sealed.Value), parameters.At(1)))
+        return
+    }
+    if call.Method == "Unwrap" {
+        const plain = UnwrapFrom(path, sinty.VariantBytes(parameters.At(0)), sinty.VariantBytes(parameters.At(1))) else problem {
+            call.Fail(problem.Name, problem.Message)
+            return
+        }
+        call.Return(sinty.VariantTuple1(sinty.VariantByteString(plain)))
+        return
+    }
+    const algorithm = sinty.VariantInt32(if sessionEncrypted(id) { 1 } else { 0 })
+    if call.Method == "Get" {
+        call.Return(sinty.VariantTuple1(sinty.VariantBoxed(algorithm)))
+        return
+    }
+    if call.Method == "GetAll" {
+        var all = sinty.NewVariantBuilder("a{sv}")
+        all.AddEntry("Algorithm", algorithm)
+        call.ReturnPropertiesAll(all.End())
+        return
+    }
+    call.FailUnknownMethod()
+}
