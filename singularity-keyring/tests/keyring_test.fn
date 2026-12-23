@@ -19,7 +19,7 @@ fn sampleData() CollectionData {
     first.Attributes.Set("server", "example.invalid")
     first.Attributes.Set("user", "ada")
     first.Secret = bytes.FromText("not a real secret")
-    data.Items.Push(first)
+    data.Items.Push($first)
     data.Items.Push(NewItemData("b2"))
     data
 }
@@ -61,7 +61,7 @@ test "both sides of an exchange derive the same key" {
 test "an encrypted session gives back what it wrapped" {
     InitCrypto()
     const key = RandomKey(16) else { panic("random") }
-    const session = NewEncryptedSession("/org/freedesktop/secrets/session/9", key)
+    const session = NewEncryptedSession("/org/freedesktop/secrets/session/9", $key)
     const sealed = session.Wrap(bytes.FromText("hello")) else { panic("wrap") }
     expect(byteCount(sealed.Parameters) == 16)
     expect(byteCount(sealed.Value) == 16)
