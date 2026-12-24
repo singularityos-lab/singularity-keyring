@@ -43,6 +43,7 @@ fn main(args [String]) i32 {
             const event = runtime.Next() else { break }
             if event.Code == lostCode() break
         }
+        PurgeMaster()
         discard owner
         0
     })
