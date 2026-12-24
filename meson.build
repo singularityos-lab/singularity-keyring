@@ -99,3 +99,7 @@ configure_file(
 install_data('data/dev.sinty.keyring.desktop',
   install_dir: get_option('datadir') / 'applications',
 )
+
+install_subdir('guide/C',
+  install_dir: get_option('datadir') / 'singularity' / 'help'
+)
