@@ -21,6 +21,14 @@ meson compile -C build
 meson install -C build
 ```
 
+`-Dpam=true` also builds `pam_singularity_keyring.so`, which opens the keyring
+with the password of the login. Add it to the PAM service of the login screen:
+
+```plain
+auth     optional  pam_singularity_keyring.so
+session  optional  pam_singularity_keyring.so
+```
+
 `-Dfoundation_binary=PATH` installs a program that is already built.
 `-Dlegacy_vala=true` builds the Vala sources kept in `legacy`.
 

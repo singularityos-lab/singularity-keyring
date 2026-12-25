@@ -82,6 +82,21 @@ else
   )
 endif
 
+if get_option('pam')
+  pam_dir = get_option('pam_dir')
+  if pam_dir == ''
+    pam_dir = get_option('libdir') / 'security'
+  endif
+  shared_module('pam_singularity_keyring',
+    'pam/pam_singularity_keyring.c',
+    name_prefix: '',
+    c_args: ['-D_GNU_SOURCE'],
+    dependencies: meson.get_compiler('c').find_library('pam'),
+    install: true,
+    install_dir: pam_dir,
+  )
+endif
+
 # D-Bus SESSION activation: the Secret Service is per-user and lives on the session
 # bus, so it must NOT be a system service. Activating it via the session dbus-daemon
 # (Exec=) rather than a `systemd --user` unit makes it start on first secrets request

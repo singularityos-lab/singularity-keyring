@@ -27,6 +27,7 @@ extern c fn cryptoPairPublic(pair u64) u64 as sk_pair_public
 extern c fn cryptoPairSession(pair u64, key u64, peer *const u8, size u64) i32 as sk_pair_session
 extern c fn cryptoPairFree(pair u64) void as sk_pair_free
 extern c fn pathEncrypted(path *const u8) i32 as sk_path_encrypted
+extern c fn loginPassword() u64 as sk_login_password
 
 fn byteCount(data bytes.Bytes) u64 {
     const size = data.Len() else { 0 }
@@ -246,4 +247,14 @@ fn NewKeyPair() Option<own KeyPair> {
     unsafe { handle = cryptoPairNew() }
     if handle == 0 return .None
     .Some(own KeyPair { handle = handle })
+}
+
+/// The password of the login, when the login left it for the keyring. It can be read once.
+fn LoginPassword() Option<String> {
+    var handle u64 = 0
+    // SAFETY: the native side returns a fresh result, or none.
+    unsafe { handle = loginPassword() }
+    const data = takeResult(handle) else { return .None }
+    const typed = data.Text() else { return .None }
+    .Some(typed)
 }

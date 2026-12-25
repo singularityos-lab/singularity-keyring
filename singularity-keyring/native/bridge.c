@@ -2,10 +2,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/keyctl.h>
 #include <sodium.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "crypto.h"
@@ -296,4 +298,27 @@ sk_pair_free(uint64_t handle)
     sk_crypto_dh_priv_free(pair->secret);
     sk_crypto_free(pair->public_key);
     free(pair);
+}
+
+/* The password pam_singularity_keyring left at the login, once. */
+uint64_t
+sk_login_password(void)
+{
+    unsigned char *data;
+    uint64_t result = 0;
+    long size;
+    long key = syscall(SYS_keyctl, KEYCTL_SEARCH, KEY_SPEC_USER_KEYRING, "user",
+                       "singularity-keyring:login", 0);
+    if (key < 0)
+        return 0;
+    size = syscall(SYS_keyctl, KEYCTL_READ, key, NULL, 0);
+    data = size > 0 ? malloc((size_t) size) : NULL;
+    if (data) {
+        if (syscall(SYS_keyctl, KEYCTL_READ, key, data, (size_t) size) == size)
+            result = result_of(data, (size_t) size);
+        sodium_memzero(data, (size_t) size);
+        free(data);
+    }
+    syscall(SYS_keyctl, KEYCTL_INVALIDATE, key);
+    return result;
 }

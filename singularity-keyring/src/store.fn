@@ -105,6 +105,12 @@ fn UnlockWithLogin() bool {
     store.Edit(fn(&state storeState) bool { state.master.CreateLoginBound() || state.master.TryLoginUnlock() })
 }
 
+/// Opens the keyring with the password of the login, or makes it when there is none.
+fn UnlockWithPassword(password String) bool {
+    if MasterExists() return UnlockMaster(password)
+    CreateMaster(password)
+}
+
 fn collectionFile(name String) String {
     const folder = store.With(fn(state storeState) String { text.Copy(state.folder) })
     gio.BuildFilename(folder, name + ".skr")

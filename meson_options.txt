@@ -2,3 +2,7 @@ option('foundation_binary', type: 'string', value: '',
   description: 'Program already built from the Foundation sources')
 option('legacy_vala', type: 'boolean', value: false,
   description: 'Build the Vala sources kept in legacy')
+option('pam', type: 'boolean', value: false,
+  description: 'Build the PAM module that opens the keyring at login')
+option('pam_dir', type: 'string', value: '',
+  description: 'Folder of the PAM modules, LIBDIR/security when empty')

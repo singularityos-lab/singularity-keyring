@@ -87,8 +87,13 @@ fn InitService() Result<void, String> {
     }
     if !HasCollection("login") { RegisterCollection("login") else problem { return .Err(problem) } }
     setAliasTarget("default", "/org/freedesktop/secrets/collection/login")
-    if UnlockWithLogin() { unlockEvery() }
+    if UnlockWithLogin() || unlockWithLoginPassword() { unlockEvery() }
     .Ok
+}
+
+fn unlockWithLoginPassword() bool {
+    const password = LoginPassword() else { return false }
+    UnlockWithPassword(password)
 }
 
 fn unlockEvery() void {
