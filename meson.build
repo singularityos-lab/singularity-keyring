@@ -104,12 +104,26 @@ endif
 service_conf = configuration_data()
 service_conf.set('bindir', get_option('prefix') / get_option('bindir'))
 
+service_dir = get_option('service_dir')
+if service_dir == ''
+  service_dir = get_option('datadir') / 'dbus-1' / 'services'
+else
+  service_conf.set('service_dir', service_dir)
+  configure_file(
+    input: 'data/singularity-keyring.conf.in',
+    output: 'singularity-keyring.conf',
+    configuration: service_conf,
+    install: true,
+    install_dir: get_option('datadir') / 'dbus-1' / 'session.d',
+  )
+endif
+
 configure_file(
   input: 'data/org.freedesktop.secrets.service.in',
   output: 'org.freedesktop.secrets.service',
   configuration: service_conf,
   install: true,
-  install_dir: get_option('datadir') / 'dbus-1' / 'services',
+  install_dir: service_dir,
 )
 
 install_data('data/dev.sinty.keyring.desktop',

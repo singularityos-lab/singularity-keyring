@@ -6,3 +6,5 @@ option('pam', type: 'boolean', value: false,
   description: 'Build the PAM module that opens the keyring at login')
 option('pam_dir', type: 'string', value: '',
   description: 'Folder of the PAM modules, LIBDIR/security when empty')
+option('service_dir', type: 'string', value: '',
+  description: 'Folder of the D-Bus service, read after the folders of the system. The one of D-Bus when empty')
